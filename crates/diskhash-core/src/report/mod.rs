@@ -1,0 +1,495 @@
+//! Self-contained HTML report generation.
+//!
+//! A report is produced for every finished task (completed, failed or
+//! cancelled). It is a single HTML file with inline CSS/JS, no external
+//! resources, and all device metadata HTML-escaped. Writes are atomic:
+//! temp file -> flush -> fsync -> rename.
+
+pub mod html;
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::device::{DeviceSnapshot, IdentityCheckResult, PartitionInfo};
+use crate::error::{FailureInfo, ReportError};
+use crate::hashing::HashResult;
+use crate::task::{ReadErrorRecord, TaskResult, TaskState};
+use crate::util::now_utc;
+
+pub use html::render_html;
+
+/// Version of the report data schema (stable, independent from the app version).
+pub const REPORT_SCHEMA_VERSION: &str = "1.1";
+
+/// Metadata supplied by the application layer.
+#[derive(Debug, Clone)]
+pub struct ReportOptions {
+    pub app_version: String,
+    pub build_timestamp: String,
+}
+
+impl Default for ReportOptions {
+    fn default() -> Self {
+        ReportOptions {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_timestamp: "未知".to_string(),
+        }
+    }
+}
+
+impl ReportOptions {
+    pub fn new(app_version: impl Into<String>, build_timestamp: impl Into<String>) -> Self {
+        ReportOptions {
+            app_version: app_version.into(),
+            build_timestamp: build_timestamp.into(),
+        }
+    }
+}
+
+/// Outcome of the report export, tracked separately from the hash task state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ReportStatus {
+    NotRequested,
+    Written { path: PathBuf },
+    Failed { path: PathBuf, error: String },
+}
+
+impl ReportStatus {
+    pub fn label_zh(&self) -> String {
+        match self {
+            ReportStatus::NotRequested => "未生成报告".to_string(),
+            ReportStatus::Written { path } => format!("报告已写入：{}", path.display()),
+            ReportStatus::Failed { path, error } => {
+                format!("报告写入失败（{}）：{error}", path.display())
+            }
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            ReportStatus::NotRequested => None,
+            ReportStatus::Written { path } | ReportStatus::Failed { path, .. } => {
+                Some(path.as_path())
+            }
+        }
+    }
+}
+
+/// Runtime environment captured for the report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvironmentSnapshot {
+    pub windows_version: String,
+    pub architecture: String,
+    pub elevated: bool,
+    pub hostname: Option<String>,
+    pub app_version: String,
+    pub build_timestamp: String,
+}
+
+/// Machine-readable summary of the read pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadSummary {
+    pub start_offset: u64,
+    pub target_bytes: u64,
+    pub bytes_read: u64,
+    pub block_size: u64,
+    pub read_calls: u64,
+    pub duration_ms: u64,
+    pub read_duration_ms: u64,
+    pub average_bytes_per_second: f64,
+}
+
+/// The complete report document (rendered to HTML for delivery).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HtmlReport {
+    pub schema_version: String,
+    pub app_version: String,
+    pub build_timestamp: String,
+    pub task_id: String,
+    pub hash_status: TaskState,
+    /// Always `generated` for a written report; kept for schema stability.
+    pub report_status: String,
+    pub report_created_at: DateTime<Utc>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub device: DeviceSnapshot,
+    #[serde(default)]
+    pub identity: Option<IdentityCheckResult>,
+    /// `整盘` or `分区`.
+    pub target_type: String,
+    pub partition: Option<PartitionInfo>,
+    pub read: ReadSummary,
+    pub hashes: Vec<HashResult>,
+    pub read_errors: Vec<ReadErrorRecord>,
+    pub failure: Option<FailureInfo>,
+    pub environment: EnvironmentSnapshot,
+    pub limitations: Vec<String>,
+}
+
+/// Build the report data model from a finished task result.
+pub fn build_report(result: &TaskResult, options: &ReportOptions) -> HtmlReport {
+    let duration = result.duration();
+    let read_duration_ms = if result.read_duration_ms > 0 {
+        result.read_duration_ms
+    } else {
+        duration.as_millis().min(u64::MAX as u128) as u64
+    };
+    let seconds = read_duration_ms as f64 / 1000.0;
+    let average = if seconds > 0.0 {
+        result.bytes_read as f64 / seconds
+    } else {
+        0.0
+    };
+
+    let windows = crate::device::windows_version();
+    let environment = EnvironmentSnapshot {
+        windows_version: windows.display(),
+        architecture: std::env::consts::ARCH.to_string(),
+        elevated: crate::device::is_elevated(),
+        hostname: crate::util::hostname(),
+        app_version: options.app_version.clone(),
+        build_timestamp: options.build_timestamp.clone(),
+    };
+    let target_type = if result.partition.is_some() {
+        "分区"
+    } else {
+        "整盘"
+    };
+
+    HtmlReport {
+        schema_version: REPORT_SCHEMA_VERSION.to_string(),
+        app_version: options.app_version.clone(),
+        build_timestamp: options.build_timestamp.clone(),
+        task_id: result.task_id.clone(),
+        hash_status: result.state,
+        report_status: "generated".to_string(),
+        report_created_at: now_utc(),
+        started_at: result.started_at,
+        finished_at: result.finished_at,
+        device: result.device.clone(),
+        identity: result.identity.clone(),
+        target_type: target_type.to_string(),
+        partition: result.partition.clone(),
+        read: ReadSummary {
+            start_offset: result.target.start_offset,
+            target_bytes: result.target.length.max(result.total_bytes),
+            bytes_read: result.bytes_read,
+            block_size: result.block_size,
+            read_calls: result.read_calls,
+            duration_ms: duration.as_millis().min(u64::MAX as u128) as u64,
+            read_duration_ms,
+            average_bytes_per_second: average,
+        },
+        // Never expose partial digests: a failed / cancelled task has no hashes.
+        hashes: if result.has_complete_hashes() {
+            result.hashes.clone()
+        } else {
+            Vec::new()
+        },
+        read_errors: result.read_errors.clone(),
+        failure: result.failure.clone(),
+        environment,
+        limitations: limitation_texts(result),
+    }
+}
+
+/// Build and atomically write the HTML report.
+pub fn generate_and_write(
+    result: &TaskResult,
+    path: &Path,
+    options: &ReportOptions,
+) -> Result<HtmlReport, ReportError> {
+    let report = build_report(result, options);
+    let html = render_html(&report);
+    write_atomic(path, html.as_bytes())?;
+    Ok(report)
+}
+
+/// Suggested report file name for a task.
+pub fn default_file_name(task_id: &str) -> String {
+    format!("DiskHash-{task_id}.html")
+}
+
+/// Write bytes to `path` atomically: write a hidden temp file in the same
+/// directory, flush + fsync it, then rename over the target.
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), ReportError> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| ReportError::Io(format!("报告路径缺少文件名：{}", path.display())))?;
+
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| ReportError::Io(format!("无法创建报告目录 {}：{e}", parent.display())))?;
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_path = parent.join(format!(
+        ".{}.{}.{}.tmp",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        unique
+    ));
+
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp_path)?;
+        file.write_all(content)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+
+    result.map_err(|e| {
+        let _ = std::fs::remove_file(&temp_path);
+        ReportError::Io(format!("写入报告 {} 失败：{e}", path.display()))
+    })
+}
+
+fn limitation_texts(result: &TaskResult) -> Vec<String> {
+    let target = match &result.partition {
+        Some(partition) => format!(
+            "本报告针对 Windows 以只读方式打开的物理磁盘设备；目标为分区 {}（起始偏移 {} 字节，长度 {} 字节）。",
+            partition.index, partition.offset_bytes, partition.length_bytes
+        ),
+        None => "本报告针对 Windows 以只读方式打开的物理磁盘设备；读取范围为设备报告的完整容量，从偏移 0 开始。"
+            .to_string(),
+    };
+    vec![
+        target,
+        "报告反映的是读取过程中设备接口实际返回的字节序列，并不保证是某一时刻的原子快照。只读句柄不会阻止其他程序或内核组件在计算期间修改设备内容。"
+            .to_string(),
+        "如果需要确保介质在计算期间不被修改，请使用硬件写保护器或在受控环境中执行计算。"
+            .to_string(),
+        "本程序只申请读取权限，不提供写入、擦除、格式化、分区修改、卷锁定或卷卸载功能。"
+            .to_string(),
+        "SHA-2 算法族（SHA-256/384/512）对应 NIST FIPS 180-4；SHA-3 算法族对应 NIST FIPS 202。SM3 为 GB/T 32905-2016 中国国密标准算法，不属于 NIST FIPS-approved 算法。本程序本身未经过 FIPS 140 验证。"
+            .to_string(),
+        "仅当实际读取字节数严格等于目标范围长度时，才会生成并展示完整目标摘要。失败或取消的任务不产生完整摘要，任何中间状态都不能作为目标范围哈希使用。"
+            .to_string(),
+        "本报告是当前读取结果的离线记录，不构成取证证据链、认证声明或法律结论；如需证据保全，请另行遵循组织的取证流程。"
+            .to_string(),
+        "设备编号（\\\\.\\PhysicalDriveN）不是稳定身份，可能因重启、热插拔或枚举顺序变化而改变；请结合型号、序列号与容量核对设备。"
+            .to_string(),
+        "不同工具、驱动或操作系统版本对同一设备的可读范围可能存在差异；如需交叉验证，请使用独立的只读工具对同一设备计算并比对摘要。"
+            .to_string(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::device::mock::{pattern, MockOpener};
+    use crate::device::{DeviceId, PartitionInfo};
+    use crate::hashing::Algorithm;
+    use crate::task::{run_hash_task, run_hash_task_with_confirmation, HashTaskConfig};
+
+    fn run(opener: &MockOpener, algorithms: Vec<Algorithm>, block_size: u64) -> TaskResult {
+        let mut config = HashTaskConfig::new(DeviceId::new(9), algorithms, block_size);
+        config.expected_snapshot = Some(opener.snapshot());
+        let cancel = AtomicBool::new(false);
+        run_hash_task(&config, opener, &cancel, &mut |_| {})
+    }
+
+    fn completed_result() -> TaskResult {
+        let opener = MockOpener::new(pattern(200_000, 21), 512);
+        let result = run(&opener, vec![Algorithm::Sha256, Algorithm::Sm3], 8192);
+        assert!(result.has_complete_hashes());
+        result
+    }
+
+    fn failed_result() -> TaskResult {
+        let opener = MockOpener::new(pattern(1000, 1), 512).with_length_override(5000);
+        let result = run(&opener, vec![Algorithm::Sha256], 4096);
+        assert_eq!(result.state, TaskState::Failed);
+        result
+    }
+
+    fn options() -> ReportOptions {
+        ReportOptions::new("1.1.0-test", "2026-12-03T00:00:00Z")
+    }
+
+    #[test]
+    fn completed_report_is_self_contained_and_contains_digests() {
+        let result = completed_result();
+        let report = build_report(&result, &options());
+        let html = render_html(&report);
+
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains(&result.task_id));
+        assert!(html.contains("SHA-256"));
+        assert!(html.contains("SM3"));
+        assert!(html.contains("GB/T 32905-2016"));
+        assert!(html.contains("FIPS 140"));
+        assert!(html.contains("报告导出状态"));
+        for hash in &result.hashes {
+            assert!(
+                html.contains(&hash.digest_hex),
+                "digest {} missing",
+                hash.algorithm
+            );
+        }
+        assert!(html.contains("data-copy"));
+        assert!(html.contains("navigator.clipboard"));
+        // Fully offline: no external resources of any kind.
+        let lower = html.to_ascii_lowercase();
+        assert!(!lower.contains("http://"));
+        assert!(!lower.contains("https://"));
+        assert!(!lower.contains("<script src"));
+        assert!(!lower.contains("<link "));
+        assert!(!lower.contains("<img "));
+        // No partial-report notice on success.
+        assert!(!html.contains("未生成完整摘要"));
+        assert_eq!(report.hashes.len(), 2);
+        assert_eq!(report.read.target_bytes, 200_000);
+    }
+
+    #[test]
+    fn failed_report_never_shows_a_complete_digest() {
+        let result = failed_result();
+        let report = build_report(&result, &options());
+        let html = render_html(&report);
+
+        assert!(report.hashes.is_empty());
+        assert!(html.contains("未生成完整摘要"));
+        assert!(html.contains("失败"));
+        assert!(html.contains("提前结束"));
+        assert!(html.contains("失败原因"));
+        // No digest table (and therefore no copy buttons / anchors).
+        assert!(!html.contains("id=\"hash-"));
+        assert!(!html.contains("class=\"copy\""));
+    }
+
+    #[test]
+    fn device_metadata_is_html_escaped() {
+        let mut result = completed_result();
+        result.device.model = Some("<script>alert('model')</script>".to_string());
+        result.device.serial = Some("\"&<>".to_string());
+        result.device.vendor = Some("<img src=x onerror=alert(1)>".to_string());
+        let html = render_html(&build_report(&result, &options()));
+
+        assert!(!html.contains("<script>alert"));
+        assert!(!html.contains("<img src=x"));
+        assert!(html.contains("&lt;script&gt;alert"));
+        assert!(html.contains("&#x27;model&#x27;"));
+        assert!(html.contains("&quot;&amp;&lt;&gt;"));
+    }
+
+    #[test]
+    fn write_report_atomically_and_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.html");
+
+        let first_result = completed_result();
+        generate_and_write(&first_result, &path, &options()).unwrap();
+        assert!(path.is_file());
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.contains(&first_result.task_id));
+        assert!(first.contains(&first_result.hashes[0].digest_hex));
+
+        // Overwrite with a failed report; the previous content must be replaced.
+        let failed = failed_result();
+        generate_and_write(&failed, &path, &options()).unwrap();
+        let second = std::fs::read_to_string(&path).unwrap();
+        assert!(second.contains("未生成完整摘要"));
+        assert!(second.contains(&failed.task_id));
+        assert_ne!(first, second);
+
+        // No temporary files left behind.
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn write_failure_is_reported_not_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not_a_dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("report.html");
+
+        let error = generate_and_write(&completed_result(), &path, &options()).unwrap_err();
+        assert!(matches!(error, ReportError::Io(_)));
+    }
+
+    #[test]
+    fn report_status_serializes_with_tagged_shape() {
+        let written = ReportStatus::Written {
+            path: PathBuf::from("D:/Reports/r.html"),
+        };
+        let json = serde_json::to_string(&written).unwrap();
+        assert!(json.contains("\"status\":\"written\""));
+
+        let failed = ReportStatus::Failed {
+            path: PathBuf::from("D:/Reports/r.html"),
+            error: "denied".into(),
+        };
+        let json = serde_json::to_string(&failed).unwrap();
+        assert!(json.contains("\"status\":\"failed\""));
+
+        assert!(serde_json::to_string(&ReportStatus::NotRequested)
+            .unwrap()
+            .contains("not_requested"));
+    }
+
+    #[test]
+    fn partition_report_contains_target_metadata_and_read_offset() {
+        let data = pattern(200_000, 91);
+        let opener = MockOpener::new(data, 512);
+        let mut config = HashTaskConfig::new(DeviceId::new(9), vec![Algorithm::Sha256], 8192);
+        config.expected_snapshot = Some(opener.snapshot());
+        config.partition = Some(PartitionInfo {
+            index: 3,
+            offset_bytes: 20_000,
+            length_bytes: 100_000,
+            drive_letter: Some('D'),
+            label: Some("Data".to_string()),
+            file_system: Some("NTFS".to_string()),
+            partition_type: Some("GPT 基本数据分区".to_string()),
+            partition_table_style: Some("GPT".to_string()),
+            partition_type_id: Some("{EBD0A0A2-B9E5-4433-87C0-68B6B72699C7}".to_string()),
+            encryption: Some("BitLocker".to_string()),
+            is_system: false,
+            is_boot: false,
+        });
+        let cancel = AtomicBool::new(false);
+        let expected_partition = config.partition.clone().unwrap();
+        let result = run_hash_task_with_confirmation(
+            &config,
+            &opener,
+            &cancel,
+            &mut |_| {},
+            &mut |_| false,
+            &mut |_| Ok(vec![expected_partition.clone()]),
+        );
+        assert!(result.has_complete_hashes());
+
+        let report = build_report(&result, &options());
+        assert_eq!(report.target_type, "分区");
+        assert_eq!(report.read.start_offset, 20_000);
+        assert_eq!(report.read.target_bytes, 100_000);
+        assert_eq!(report.schema_version, "1.1");
+        let html = render_html(&report);
+        assert!(html.contains("分区表类型"));
+        assert!(html.contains("GPT"));
+        assert!(html.contains("20000"));
+        assert!(html.contains("100000"));
+        assert!(html.contains("BitLocker"));
+    }
+}

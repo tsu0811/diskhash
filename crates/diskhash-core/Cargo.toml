@@ -1,0 +1,40 @@
+[package]
+name = "diskhash-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "DiskHash core: physical disk discovery, read-only sequential reader, multi-algorithm hash engine and self-contained HTML report generator."
+
+[features]
+default = []
+# Test-only scripted device / fault injection. Never enabled by release builds.
+mock = []
+
+[dependencies]
+sha2 = "0.10.9"
+sha3 = "0.10.9"
+sm3 = "0.4.2"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Devices_DeviceAndDriverInstallation",
+] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[[example]]
+name = "generate_report_samples"
+path = "examples/generate_report_samples.rs"
+required-features = ["mock"]

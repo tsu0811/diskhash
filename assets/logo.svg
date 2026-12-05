@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <clipPath id="iconClip">
+      <rect x="64" y="64" width="384" height="384" rx="88"/>
+    </clipPath>
+  </defs>
+
+  <!-- 主体圆角方形：三段纯色斜切拼色 -->
+  <g clip-path="url(#iconClip)">
+    <rect x="64" y="64" width="384" height="384" fill="#14265C"/>
+    <polygon points="64,64 300,64 64,270" fill="#4D8DE8"/>
+    <polygon points="448,270 448,448 240,448" fill="#2A4A9E"/>
+  </g>
+
+  <!-- 井号：skewX 实现原图的右倾斜体，无阴影 -->
+  <g transform="translate(256 256) skewX(-8)" fill="#FFFFFF">
+    <rect x="-66"  y="-132" width="40"  height="264" rx="4"/>
+    <rect x="26"   y="-132" width="40"  height="264" rx="4"/>
+    <rect x="-132" y="-64"  width="264" height="40"  rx="4"/>
+    <rect x="-132" y="24"   width="264" height="40"  rx="4"/>
+  </g>
+
+  <!-- 右侧像素方块：大 / 深 / 浅 -->
+  <rect x="424" y="164" width="44" height="44" rx="6" fill="#3F7FE0"/>
+  <rect x="470" y="136" width="28" height="28" rx="5" fill="#2B5FD9"/>
+  <rect x="478" y="198" width="22" height="22" rx="4" fill="#A9CFF5"/>
+</svg>

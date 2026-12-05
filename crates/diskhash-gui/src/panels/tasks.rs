@@ -1,0 +1,298 @@
+//! Task list: one card per queued task, docked as the right-hand column.
+//!
+//! The column is always shown and occupies the whole window height below the
+//! title bar. The window is sized as "main content + this column" (see
+//! `gui.rs`), so the details box keeps the width it was designed for. A card
+//! shows values only — target, algorithms, report, state — and carries its own
+//! start/stop button. Only one task runs at a time; the other cards stay
+//! queued.
+
+use std::time::Duration;
+
+use diskhash_core::task::TaskState;
+use diskhash_core::util::human_duration;
+use eframe::egui::{self, Margin, RichText, Stroke};
+
+use crate::app::{BatchMode, DiskHashApp, RunningTask, TaskItem};
+use crate::theme::{space, RADIUS};
+use crate::widgets::{self, Tone};
+
+/// Column width: enough for a device path, seven algorithm names and a button
+/// at the smaller card font.
+pub(crate) const PANEL_WIDTH: f32 = 264.0;
+const BUTTON_HEIGHT: f32 = 28.0;
+
+/// What the cards asked for this frame; applied after the panel is drawn.
+#[derive(Default)]
+struct CardActions {
+    start: Option<u64>,
+    stop: Option<u64>,
+    followup: Option<u64>,
+    detail: Option<u64>,
+    start_all: bool,
+    stop_all: bool,
+}
+
+pub(crate) fn show(app: &mut DiskHashApp, ctx: &egui::Context) {
+    let p = app.palette;
+    let mut actions = CardActions::default();
+
+    egui::SidePanel::right("task_list_panel")
+        .exact_width(PANEL_WIDTH)
+        .resizable(false)
+        .frame(
+            egui::Frame::new()
+                .fill(p.bg_window)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .inner_margin(Margin::same(12)),
+        )
+        .show(ctx, |ui| {
+            ui.label(RichText::new("任务列表").heading().strong());
+            ui.add_space(space::SM);
+
+            let footer_height = 32.0;
+            let scroll_height = (ui.available_height() - footer_height - space::XS).max(80.0);
+            let any_running = !app.running.is_empty();
+            egui::ScrollArea::vertical()
+                .id_salt("task_list_scroll")
+                .auto_shrink([false, false])
+                .max_height(scroll_height)
+                .show(ui, |ui| {
+                    for task in &app.tasks {
+                        let active = app.running.contains_key(&task.id);
+                        let running = app.running.get(&task.id);
+                        task_card(ui, &p, task, active, running, any_running, &mut actions);
+                        ui.add_space(space::SM);
+                    }
+                });
+            ui.add_space(space::XS);
+            batch_controls(app, ui, &mut actions);
+        });
+
+    if actions.start_all {
+        app.start_all_tasks();
+    }
+    if actions.stop_all {
+        app.request_cancel_all();
+    }
+    if let Some(id) = actions.start {
+        app.start_task(id);
+    }
+    if let Some(id) = actions.stop {
+        app.request_cancel(id);
+    }
+    if let Some(id) = actions.followup {
+        app.open_task_followup(id);
+    }
+    if let Some(id) = actions.detail {
+        app.open_task_result(id);
+    }
+}
+
+fn task_card(
+    ui: &mut egui::Ui,
+    p: &crate::theme::Palette,
+    task: &TaskItem,
+    active: bool,
+    running: Option<&RunningTask>,
+    any_running: bool,
+    actions: &mut CardActions,
+) {
+    let (status, tone) = status_of(task, active, running);
+    let (fg, _) = tone.colors(p);
+
+    egui::Frame::new()
+        .fill(p.bg_panel)
+        .stroke(Stroke::new(
+            1.0_f32,
+            if active { p.accent } else { p.border },
+        ))
+        .corner_radius(RADIUS)
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            value_line(ui, RichText::new(target_text(task)).small().strong());
+            value_line(ui, RichText::new(algorithms_text(task)).small());
+            value_line(
+                ui,
+                RichText::new(report_text(task)).small().color(p.ink_muted),
+            );
+            value_line(ui, RichText::new(status).small().color(fg).strong());
+
+            ui.add_space(space::SM);
+            let width = ui.available_width();
+
+            // A finished card offers its outcome: the report folder when an
+            // HTML report was written, the digests otherwise.
+            if !active && task.outcome == Some(TaskState::Completed) {
+                let label = if task.existing_report().is_some() {
+                    "打开报告所在文件夹"
+                } else {
+                    "查看哈希值"
+                };
+                if widgets::secondary_button_sized(
+                    ui,
+                    p,
+                    label,
+                    true,
+                    egui::vec2(width, BUTTON_HEIGHT),
+                )
+                .clicked()
+                {
+                    actions.followup = Some(task.id);
+                }
+                ui.add_space(space::XS);
+            }
+
+            if !active
+                && matches!(task.outcome, Some(TaskState::Failed | TaskState::Cancelled))
+                && task.result.is_some()
+            {
+                if widgets::secondary_button_sized(
+                    ui,
+                    p,
+                    "查看详情",
+                    true,
+                    egui::vec2(width, BUTTON_HEIGHT),
+                )
+                .clicked()
+                {
+                    actions.detail = Some(task.id);
+                }
+                ui.add_space(space::XS);
+            }
+
+            if active {
+                let cancelling = running
+                    .map(|task| task.state == TaskState::Cancelling)
+                    .unwrap_or(false);
+                let label = if cancelling {
+                    "正在停止…"
+                } else {
+                    "停止"
+                };
+                if widgets::danger_button_sized(
+                    ui,
+                    p,
+                    label,
+                    !cancelling,
+                    egui::vec2(width, BUTTON_HEIGHT),
+                )
+                .clicked()
+                {
+                    actions.stop = Some(task.id);
+                }
+            } else if task.outcome == Some(TaskState::Completed) {
+                // A finished card is not waiting for anything: its main action
+                // is a quiet "run it again", styled like the other card
+                // actions instead of the accent button.
+                if widgets::secondary_button_sized(
+                    ui,
+                    p,
+                    "重新计算",
+                    !any_running,
+                    egui::vec2(width, BUTTON_HEIGHT),
+                )
+                .clicked()
+                {
+                    actions.start = Some(task.id);
+                }
+            } else if widgets::primary_button_sized(
+                ui,
+                p,
+                "开始计算",
+                !any_running,
+                egui::vec2(width, BUTTON_HEIGHT),
+            )
+            .clicked()
+            {
+                actions.start = Some(task.id);
+            }
+        });
+}
+
+fn batch_controls(app: &mut DiskHashApp, ui: &mut egui::Ui, actions: &mut CardActions) {
+    let p = app.palette;
+    let can_start = app.batch_can_start();
+    let can_stop = !app.running.is_empty();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let mut mode = app.batch_mode;
+        egui::ComboBox::from_id_salt("batch_mode")
+            .selected_text(RichText::new(mode.label_zh()).small())
+            .width(78.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut mode, BatchMode::Sequential, "顺序执行");
+                ui.selectable_value(&mut mode, BatchMode::Parallel, "并行执行");
+            });
+        app.batch_mode = mode;
+
+        if widgets::compact_primary_button(ui, &p, "全部计算", can_start, 70.0).clicked() {
+            actions.start_all = true;
+        }
+        if widgets::compact_danger_button(ui, &p, "全部停止", can_stop, 70.0).clicked() {
+            actions.stop_all = true;
+        }
+    });
+}
+
+/// One value line of a card. Labels never sense clicks, so they cannot swallow
+/// the button underneath them.
+fn value_line(ui: &mut egui::Ui, text: RichText) {
+    ui.add(egui::Label::new(text).wrap().sense(egui::Sense::hover()));
+}
+
+/// `PhysicalDriveN`, followed by the partition when one was selected.
+pub(crate) fn target_text(task: &TaskItem) -> String {
+    let mut text = format!("PhysicalDrive{}", task.snapshot.device_number);
+    if let Some(partition) = task.config.partition.as_ref() {
+        text.push_str("  ·  ");
+        text.push_str(&partition.display_title());
+    }
+    text
+}
+
+fn algorithms_text(task: &TaskItem) -> String {
+    task.config
+        .algorithms
+        .iter()
+        .map(|algorithm| algorithm.canonical_name())
+        .collect::<Vec<_>>()
+        .join("、")
+}
+
+fn report_text(task: &TaskItem) -> &'static str {
+    if task.report_path.is_some() {
+        "HTML 报告"
+    } else {
+        "无 HTML 报告"
+    }
+}
+
+/// `未计算` before the first run, the estimated remaining time while running,
+/// and the terminal state afterwards.
+fn status_of(task: &TaskItem, active: bool, running: Option<&RunningTask>) -> (String, Tone) {
+    if active {
+        let eta = running
+            .and_then(|task| task.progress.as_ref())
+            .and_then(|progress| progress.eta_seconds);
+        return match eta {
+            Some(seconds) if seconds.is_finite() => (
+                format!(
+                    "剩余 {}",
+                    human_duration(Duration::from_secs_f64(
+                        seconds.clamp(0.0, 86_400.0 * 365.0)
+                    ))
+                ),
+                Tone::Info,
+            ),
+            _ => ("计算中".to_string(), Tone::Info),
+        };
+    }
+    match task.outcome {
+        None => ("未计算".to_string(), Tone::Neutral),
+        Some(TaskState::Completed) => ("已完成".to_string(), Tone::Ok),
+        Some(TaskState::Failed) => ("失败".to_string(), Tone::Bad),
+        Some(TaskState::Cancelled) => ("已停止".to_string(), Tone::Warn),
+        Some(state) => (state.label_zh().to_string(), Tone::Neutral),
+    }
+}

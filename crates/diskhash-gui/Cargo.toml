@@ -1,0 +1,29 @@
+[package]
+name = "diskhash-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "DiskHash GUI frontend (eframe/egui): device selection, progress, results and report actions on top of diskhash-core."
+
+[features]
+default = []
+# Deterministic mock backend for GUI-only development. Never enabled in
+# release builds: without it `mock.rs` is not compiled at all.
+mock = ["diskhash-core/mock"]
+# Test-only offscreen framebuffer capture used by the acceptance harness.
+screenshot = ["eframe/__screenshot"]
+
+[dependencies]
+diskhash-core = { path = "../diskhash-core" }
+eframe = { version = "=0.32.3", default-features = false, features = ["default_fonts", "glow"] }
+rfd = { version = "0.15.4", default-features = false }
+chrono = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
