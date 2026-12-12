@@ -29,11 +29,13 @@ pub fn render_html(report: &HtmlReport) -> String {
     h.push_str(REPORT_CSS);
     h.push_str("</style>\n</head>\n<body>\n<main class=\"page\">\n");
 
-    render_hero(&mut h, report);
+    render_masthead(&mut h, report);
     render_status(&mut h, report);
     render_task_summary(&mut h, report);
+    h.push_str("<div class=\"columns\">\n");
     render_device(&mut h, report);
     render_read_summary(&mut h, report);
+    h.push_str("</div>\n");
     render_hashes(&mut h, report);
     render_read_errors(&mut h, report);
     render_environment(&mut h, report);
@@ -54,27 +56,38 @@ pub fn render_html(report: &HtmlReport) -> String {
     h
 }
 
-fn render_hero(h: &mut String, report: &HtmlReport) {
-    h.push_str(
-        "<header class=\"hero\">\n<div class=\"brand\">DiskHash · Physical Disk Hash</div>\n",
-    );
-    h.push_str("<h1>物理磁盘哈希报告</h1>\n");
+fn render_masthead(h: &mut String, report: &HtmlReport) {
+    h.push_str("<header class=\"masthead\">\n<div class=\"masthead-title\">\n");
+    h.push_str("<div class=\"brand\">DiskHash · Physical Disk Hash</div>\n");
+    h.push_str("<h1>物理磁盘哈希报告</h1>\n</div>\n");
+    h.push_str("<dl class=\"masthead-meta\">\n");
     let _ = writeln!(
         h,
-        "<p class=\"sub\">任务 <code>{}</code> · 生成于 {}</p>",
-        escape_html(&report.task_id),
+        "<div><dt>任务</dt><dd><code>{}</code></dd></div>",
+        escape_html(&report.task_id)
+    );
+    let _ = writeln!(
+        h,
+        "<div><dt>生成于</dt><dd>{}</dd></div>",
         escape_html(&format_utc(&report.report_created_at))
     );
-    h.push_str("</header>\n");
+    h.push_str("</dl>\n</header>\n");
 }
 
 fn render_status(h: &mut String, report: &HtmlReport) {
     let class = status_class(report.hash_status);
-    let _ = writeln!(h, "<section class=\"status {}\">", class);
+    let _ = writeln!(h, "<section class=\"status {class}\">");
     let _ = writeln!(
         h,
         "<div class=\"status-line\"><span class=\"dot\"></span><strong>哈希状态：{}</strong></div>",
         escape_html(report.hash_status.label_zh())
+    );
+    let _ = writeln!(
+        h,
+        "<p class=\"status-note\">实际读取 {} / 目标 {}（{:.4}%）</p>",
+        escape_html(&human_bytes(report.read.bytes_read)),
+        escape_html(&human_bytes(report.read.target_bytes)),
+        percent(report.read.bytes_read, report.read.target_bytes)
     );
     if let Some(failure) = &report.failure {
         let code = failure
@@ -89,20 +102,13 @@ fn render_status(h: &mut String, report: &HtmlReport) {
             escape_html(&code)
         );
     }
-    let _ = writeln!(
-        h,
-        "<p class=\"status-note\">实际读取 {} / 目标 {}（{:.4}%）</p>",
-        escape_html(&human_bytes(report.read.bytes_read)),
-        escape_html(&human_bytes(report.read.target_bytes)),
-        percent(report.read.bytes_read, report.read.target_bytes)
-    );
     h.push_str("</section>\n");
 }
 
 fn render_task_summary(h: &mut String, report: &HtmlReport) {
-    h.push_str("<h2>任务摘要</h2>\n<div class=\"table-wrap\"><table class=\"grid kv\">\n<tbody>\n");
-    row(h, "任务 ID", &report.task_id);
-    row(
+    section_start(h, "任务摘要");
+    field(h, "任务 ID", &report.task_id);
+    field(
         h,
         "哈希状态",
         &format!(
@@ -111,27 +117,27 @@ fn render_task_summary(h: &mut String, report: &HtmlReport) {
             state_code(report.hash_status)
         ),
     );
-    row(h, "报告导出状态", &report.report_status);
-    row(h, "报告生成时间", &format_utc(&report.report_created_at));
-    row(h, "任务开始时间", &format_utc(&report.started_at));
+    field_wide(h, "报告导出状态", &report.report_status);
+    field(h, "报告生成时间", &format_utc(&report.report_created_at));
+    field(h, "任务开始时间", &format_utc(&report.started_at));
     let finished = report
         .finished_at
         .as_ref()
         .map(format_utc)
         .unwrap_or_else(|| "—".to_string());
-    row(h, "任务结束时间", &finished);
-    row(
+    field(h, "任务结束时间", &finished);
+    field(
         h,
         "任务耗时",
         &human_duration(Duration::from_millis(report.read.duration_ms)),
     );
-    row(h, "程序版本", &report.app_version);
-    row(h, "构建时间", &report.build_timestamp);
-    row(h, "报告 schema 版本", &report.schema_version);
-    row(h, "目标类型", &report.target_type);
+    field(h, "程序版本", &report.app_version);
+    field(h, "构建时间", &report.build_timestamp);
+    field(h, "报告 schema 版本", &report.schema_version);
+    field(h, "目标类型", &report.target_type);
     if let Some(identity) = &report.identity {
-        row(h, "设备身份判定", identity.verdict.label_zh());
-        row(
+        field(h, "设备身份判定", identity.verdict.label_zh());
+        field(
             h,
             "可靠身份字段",
             &if identity.reliable_fields.is_empty() {
@@ -140,15 +146,15 @@ fn render_task_summary(h: &mut String, report: &HtmlReport) {
                 identity.reliable_fields.join("、")
             },
         );
-        row(h, "身份判定依据", &identity.reasons.join("；"));
+        field_wide(h, "身份判定依据", &identity.reasons.join("；"));
     }
     match &report.partition {
         Some(partition) => {
-            row(h, "分区表类型", partition.table_style());
-            row(h, "分区编号", &partition.index.to_string());
-            row(h, "分区类型", opt(&partition.partition_type));
-            row(h, "分区类型标识", opt(&partition.partition_type_id));
-            row(
+            field(h, "分区表类型", partition.table_style());
+            field(h, "分区编号", &partition.index.to_string());
+            field(h, "分区类型", opt(&partition.partition_type));
+            field(h, "分区类型标识", opt(&partition.partition_type_id));
+            field(
                 h,
                 "分区起始偏移",
                 &format!(
@@ -157,7 +163,7 @@ fn render_task_summary(h: &mut String, report: &HtmlReport) {
                     human_bytes(partition.offset_bytes)
                 ),
             );
-            row(
+            field(
                 h,
                 "分区长度",
                 &format!(
@@ -166,43 +172,43 @@ fn render_task_summary(h: &mut String, report: &HtmlReport) {
                     human_bytes(partition.length_bytes)
                 ),
             );
-            row(h, "分区盘符", &opt_char(partition.drive_letter));
-            row(h, "分区卷标", opt(&partition.label));
-            row(h, "文件系统", opt(&partition.file_system));
-            row(h, "加密标记", opt(&partition.encryption));
+            field(h, "分区盘符", &opt_char(partition.drive_letter));
+            field(h, "分区卷标", opt(&partition.label));
+            field(h, "文件系统", opt(&partition.file_system));
+            field(h, "加密标记", opt(&partition.encryption));
         }
-        None => row(h, "目标范围", "整盘（偏移 0 至设备末尾）"),
+        None => field(h, "目标范围", "整盘（偏移 0 至设备末尾）"),
     }
-    h.push_str("</tbody>\n</table>\n</div>\n");
+    section_end(h);
 }
 
 fn render_device(h: &mut String, report: &HtmlReport) {
     let d = &report.device;
-    h.push_str("<h2>设备信息</h2>\n<div class=\"table-wrap\"><table class=\"grid kv\">\n<tbody>\n");
-    row(h, "设备路径", &d.device_path);
-    row(h, "设备编号", &format!("PhysicalDrive{}", d.device_number));
-    row(h, "接口路径", opt(&d.interface_path));
-    row(h, "型号", opt(&d.model));
-    row(h, "厂商", opt(&d.vendor));
-    row(h, "序列号", opt(&d.serial));
-    row(
+    section_start(h, "设备信息");
+    field(h, "设备路径", &d.device_path);
+    field(h, "设备编号", &format!("PhysicalDrive{}", d.device_number));
+    field(h, "接口路径", opt(&d.interface_path));
+    field(h, "型号", opt(&d.model));
+    field(h, "厂商", opt(&d.vendor));
+    field(h, "序列号", opt(&d.serial));
+    field(
         h,
         "容量",
         &format!("{} 字节（{}）", d.size_bytes, human_bytes(d.size_bytes)),
     );
-    row(h, "逻辑扇区大小", &opt_number(d.logical_sector_size));
-    row(h, "物理扇区大小", &opt_number(d.physical_sector_size));
-    row(h, "总线类型", opt(&d.bus_type));
-    row(
+    field(h, "逻辑扇区大小", &opt_number(d.logical_sector_size));
+    field(h, "物理扇区大小", &opt_number(d.physical_sector_size));
+    field(h, "总线类型", opt(&d.bus_type));
+    field(
         h,
         "设备类型",
         &d.device_type
             .map(|value| value.to_string())
             .unwrap_or_else(|| "未知/不可用".to_string()),
     );
-    row(h, "可移动介质", yes_no(d.removable));
-    row(h, "系统盘", yes_no(d.is_system_disk));
-    row(
+    field(h, "可移动介质", yes_no(d.removable));
+    field(h, "系统盘", yes_no(d.is_system_disk));
+    field(
         h,
         "信息完整性",
         if d.is_complete_info() {
@@ -212,46 +218,46 @@ fn render_device(h: &mut String, report: &HtmlReport) {
         },
     );
     if let Some(note) = &d.info_note {
-        row(h, "备注", note);
+        field_wide(h, "备注", note);
     }
-    h.push_str("</tbody>\n</table>\n</div>\n");
+    section_end(h);
 }
 
 fn render_read_summary(h: &mut String, report: &HtmlReport) {
     let r = &report.read;
-    h.push_str("<h2>读取统计</h2>\n<div class=\"table-wrap\"><table class=\"grid kv\">\n<tbody>\n");
-    row(
+    section_start(h, "读取统计");
+    field(
         h,
         "实际读取起始偏移",
         &format!("{} 字节（{}）", r.start_offset, human_bytes(r.start_offset)),
     );
-    row(
+    field(
         h,
         "目标范围长度",
         &format!("{} 字节（{}）", r.target_bytes, human_bytes(r.target_bytes)),
     );
-    row(
+    field(
         h,
         "实际读取字节数",
         &format!("{} 字节（{}）", r.bytes_read, human_bytes(r.bytes_read)),
     );
-    row(
+    field(
         h,
         "完成比例",
         &format!("{:.4}%", percent(r.bytes_read, r.target_bytes)),
     );
-    row(
+    field(
         h,
         "读取块大小",
         &format!("{} 字节（{}）", r.block_size, human_bytes(r.block_size)),
     );
-    row(h, "读取调用次数", &r.read_calls.to_string());
-    row(
+    field(h, "读取调用次数", &r.read_calls.to_string());
+    field(
         h,
         "读取耗时",
         &human_duration(Duration::from_millis(r.read_duration_ms)),
     );
-    row(
+    field(
         h,
         "平均吞吐",
         &format!(
@@ -259,21 +265,22 @@ fn render_read_summary(h: &mut String, report: &HtmlReport) {
             human_bytes(r.average_bytes_per_second.max(0.0) as u64)
         ),
     );
-    row(h, "读取错误记录数", &report.read_errors.len().to_string());
-    h.push_str("</tbody>\n</table>\n</div>\n");
+    field(h, "读取错误记录数", &report.read_errors.len().to_string());
+    section_end(h);
 }
 
 fn render_hashes(h: &mut String, report: &HtmlReport) {
-    h.push_str("<h2>哈希结果</h2>\n");
+    h.push_str("<section class=\"block\">\n<h2>哈希结果</h2>\n");
     if report.hashes.is_empty() {
         h.push_str(
             "<div class=\"notice\">该任务未完整成功，未生成完整摘要。已读取的部分字节不能作为目标范围哈希使用。</div>\n",
         );
+        h.push_str("</section>\n");
         return;
     }
 
     h.push_str("<div class=\"table-wrap\"><table class=\"grid digest-table\">\n");
-    h.push_str("<thead><tr><th>算法</th><th>摘要长度</th><th>标准</th><th>摘要值（十六进制）</th><th class=\"no-print\">操作</th></tr></thead>\n<tbody>\n");
+    h.push_str("<thead><tr><th>算法</th><th>标准</th><th>摘要值（十六进制）</th><th class=\"no-print\">操作</th></tr></thead>\n<tbody>\n");
     for (index, hash) in report.hashes.iter().enumerate() {
         let row_class = if hash.complete {
             ""
@@ -282,11 +289,10 @@ fn render_hashes(h: &mut String, report: &HtmlReport) {
         };
         let _ = writeln!(
             h,
-            "<tr{}><td><strong>{}</strong></td><td>{} bit（{} 字符）</td><td>{}</td><td><code class=\"digest\" id=\"hash-{}\">{}</code></td><td class=\"no-print\"><button type=\"button\" class=\"copy\" data-copy=\"hash-{}\">复制</button></td></tr>",
+            "<tr{}><td class=\"alg\"><strong>{}</strong><span class=\"dim\">{} bit</span></td><td class=\"std\">{}</td><td><code class=\"digest\" id=\"hash-{}\">{}</code></td><td class=\"no-print\"><button type=\"button\" class=\"copy\" data-copy=\"hash-{}\">复制</button></td></tr>",
             row_class,
             escape_html(hash.algorithm.canonical_name()),
             hash.digest_bits,
-            hash.digest_hex.len(),
             escape_html(hash.algorithm.standard_reference()),
             index,
             escape_html(&hash.digest_hex),
@@ -297,10 +303,11 @@ fn render_hashes(h: &mut String, report: &HtmlReport) {
     if report.hashes.iter().any(|hash| !hash.complete) {
         h.push_str("<div class=\"notice\">注意：存在未覆盖完整目标范围的摘要，不能作为目标范围哈希使用。</div>\n");
     }
+    h.push_str("</section>\n");
 }
 
 fn render_read_errors(h: &mut String, report: &HtmlReport) {
-    h.push_str("<h2>读取错误与重试</h2>\n");
+    h.push_str("<section class=\"block\">\n<h2>读取错误与重试</h2>\n");
     if report.read_errors.is_empty() {
         let _ = writeln!(
             h,
@@ -308,6 +315,7 @@ fn render_read_errors(h: &mut String, report: &HtmlReport) {
             crate::task::MAX_RETRIES_PER_READ,
             crate::task::MAX_SPLIT_DEPTH
         );
+        h.push_str("</section>\n");
         return;
     }
 
@@ -354,15 +362,15 @@ fn render_read_errors(h: &mut String, report: &HtmlReport) {
             escape_html(&error.message)
         );
     }
-    h.push_str("</tbody>\n</table>\n</div>\n");
+    h.push_str("</tbody>\n</table>\n</div>\n</section>\n");
 }
 
 fn render_environment(h: &mut String, report: &HtmlReport) {
     let e = &report.environment;
-    h.push_str("<h2>运行环境</h2>\n<div class=\"table-wrap\"><table class=\"grid kv\">\n<tbody>\n");
-    row(h, "Windows 版本", &e.windows_version);
-    row(h, "程序架构", &e.architecture);
-    row(
+    section_start(h, "运行环境");
+    field(h, "Windows 版本", &e.windows_version);
+    field(h, "程序架构", &e.architecture);
+    field(
         h,
         "权限级别",
         if e.elevated {
@@ -371,25 +379,48 @@ fn render_environment(h: &mut String, report: &HtmlReport) {
             "未提升（可能无法打开物理磁盘）"
         },
     );
-    row(h, "主机名", opt(&e.hostname));
-    row(h, "程序版本", &e.app_version);
-    row(h, "构建时间", &e.build_timestamp);
-    row(h, "报告 schema 版本", &report.schema_version);
-    h.push_str("</tbody>\n</table>\n</div>\n");
+    field(h, "主机名", opt(&e.hostname));
+    field(h, "程序版本", &e.app_version);
+    field(h, "构建时间", &e.build_timestamp);
+    field(h, "报告 schema 版本", &report.schema_version);
+    section_end(h);
 }
 
 fn render_limitations(h: &mut String, report: &HtmlReport) {
-    h.push_str("<h2>一致性与使用限制</h2>\n<ol class=\"limits\">\n");
+    h.push_str("<section class=\"block\">\n<h2>一致性与使用限制</h2>\n<ol class=\"limits\">\n");
     for item in &report.limitations {
         let _ = writeln!(h, "<li>{}</li>", escape_html(item));
     }
-    h.push_str("</ol>\n");
+    h.push_str("</ol>\n</section>\n");
 }
 
-fn row(h: &mut String, label: &str, value: &str) {
+fn section_start(h: &mut String, title: &str) {
     let _ = writeln!(
         h,
-        "<tr><th>{}</th><td>{}</td></tr>",
+        "<section class=\"block\">\n<h2>{}</h2>\n<div class=\"fields\">",
+        escape_html(title)
+    );
+}
+
+fn section_end(h: &mut String) {
+    h.push_str("</div>\n</section>\n");
+}
+
+/// One label/value pair inside a field grid.
+fn field(h: &mut String, label: &str, value: &str) {
+    let _ = writeln!(
+        h,
+        "<div class=\"field\"><span class=\"k\">{}</span><span class=\"v\">{}</span></div>",
+        escape_html(label),
+        escape_html(value)
+    );
+}
+
+/// A field that must span the whole grid: long prose or a full path.
+fn field_wide(h: &mut String, label: &str, value: &str) {
+    let _ = writeln!(
+        h,
+        "<div class=\"field wide\"><span class=\"k\">{}</span><span class=\"v\">{}</span></div>",
         escape_html(label),
         escape_html(value)
     );
@@ -488,96 +519,147 @@ body {
   background: var(--bg);
   color: var(--ink);
   font-family: "Segoe UI", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-  font-size: 15px;
-  line-height: 1.55;
+  font-size: 13px;
+  line-height: 1.45;
 }
-.page { max-width: 1040px; margin: 0 auto; padding: 32px 28px 48px; }
-.hero { border-bottom: 2px solid var(--line); padding-bottom: 18px; margin-bottom: 22px; }
-.brand { font-size: 13px; font-weight: 700; letter-spacing: 3px; text-transform: uppercase; color: var(--muted); }
-h1 { font-size: 28px; margin: 6px 0 8px; }
-.sub { color: var(--muted); margin: 0; }
-.sub code { font-family: Consolas, "Cascadia Mono", monospace; }
-h2 { font-size: 19px; margin: 30px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.page { max-width: 1200px; margin: 0 auto; padding: 16px 18px 24px; }
+.masthead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 6px 24px;
+  border-bottom: 2px solid var(--line);
+  padding-bottom: 8px;
+  margin-bottom: 10px;
+}
+.brand { font-size: 11px; font-weight: 700; letter-spacing: 2px; text-transform: uppercase; color: var(--muted); }
+h1 { font-size: 20px; margin: 2px 0 0; }
+.masthead-meta { display: flex; flex-wrap: wrap; gap: 4px 20px; margin: 0; }
+.masthead-meta div { display: flex; gap: 6px; align-items: baseline; }
+.masthead-meta dt { color: var(--muted); font-size: 12px; }
+.masthead-meta dd { margin: 0; font-size: 12px; }
+.masthead-meta code { font-family: Consolas, "Cascadia Mono", monospace; }
 .status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 18px;
   border: 1px solid var(--line);
-  border-left-width: 6px;
-  border-radius: 8px;
+  border-left-width: 5px;
+  border-radius: 6px;
   background: var(--panel);
-  padding: 14px 18px;
-  margin: 18px 0 8px;
+  padding: 7px 12px;
+  margin: 0 0 10px;
 }
 .status.ok { border-left-color: var(--ok); background: var(--ok-bg); }
 .status.bad { border-left-color: var(--bad); background: var(--bad-bg); }
 .status.warn { border-left-color: var(--warn); background: var(--warn-bg); }
 .status.pending { border-left-color: var(--muted); }
-.status-line { font-size: 17px; }
-.status-detail { margin: 8px 0 0; }
-.status-note { margin: 6px 0 0; color: var(--muted); }
+.status-line { font-size: 14px; display: flex; align-items: center; gap: 7px; }
+.status .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; opacity: .7; }
+.status.ok .status-line { color: var(--ok); }
+.status.bad .status-line { color: var(--bad); }
+.status.warn .status-line { color: var(--warn); }
+.status-note { margin: 0; color: var(--muted); font-size: 12px; }
+.status-detail { margin: 0; flex-basis: 100%; font-size: 12.5px; }
 .notice {
   border: 1px solid #e3c26b;
   background: #fff8e1;
-  border-radius: 8px;
-  padding: 12px 16px;
+  border-radius: 6px;
+  padding: 7px 10px;
   font-weight: 600;
-  margin: 10px 0;
+  margin: 8px 0 0;
 }
-.muted { color: var(--muted); }
-.table-wrap { overflow-x: auto; }
-table.grid {
-  width: 100%;
-  border-collapse: collapse;
+.muted { color: var(--muted); margin: 0; font-size: 12px; }
+.columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr)); gap: 10px; }
+.block {
   background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 6px;
+  padding: 9px 12px 10px;
+  margin: 0 0 10px;
+  min-width: 0;
 }
+.columns .block { margin-bottom: 0; }
+h2 {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: .5px;
+  margin: 0 0 7px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
+  gap: 2px 16px;
+}
+.field {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  padding: 1px 0;
+  border-bottom: 1px dotted var(--line);
+}
+.field.wide { grid-column: 1 / -1; }
+.field .k { flex: 0 0 auto; min-width: 92px; color: var(--muted); font-size: 12px; }
+.field .v { min-width: 0; overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; }
+table.grid { width: 100%; border-collapse: collapse; font-size: 12px; }
 table.grid th, table.grid td {
   text-align: left;
   vertical-align: top;
-  padding: 9px 12px;
+  padding: 4px 8px;
   border-bottom: 1px solid var(--line);
 }
-table.grid thead th { background: #eef2f6; font-size: 13px; letter-spacing: .4px; }
+table.grid thead th { background: #eef2f6; font-size: 12px; white-space: nowrap; }
 table.grid tbody tr:last-child th, table.grid tbody tr:last-child td { border-bottom: none; }
-table.kv th { width: 210px; color: var(--muted); font-weight: 600; background: #fafbfc; }
+.digest-table td.alg { white-space: nowrap; }
+.digest-table td.alg .dim { color: var(--muted); margin-left: 6px; }
+.digest-table td.std { white-space: nowrap; color: var(--muted); }
 .digest-table td { word-break: break-all; }
 code.digest {
   font-family: Consolas, "Cascadia Mono", monospace;
-  font-size: 13px;
+  font-size: 12px;
   background: #f3f5f8;
   border: 1px solid var(--line);
-  border-radius: 6px;
-  padding: 6px 8px;
+  border-radius: 4px;
+  padding: 2px 6px;
   display: inline-block;
 }
 button.copy {
   font: inherit;
-  font-size: 13px;
-  padding: 5px 12px;
-  border-radius: 6px;
+  font-size: 12px;
+  padding: 2px 10px;
+  border-radius: 4px;
   border: 1px solid #8ea3b8;
   background: #fff;
   color: var(--ink);
   cursor: pointer;
+  white-space: nowrap;
 }
 button.copy:hover { background: #eef4fa; }
 tr.incomplete td { background: #fff4d6; }
 .badge {
   display: inline-block;
-  font-size: 12px;
-  padding: 1px 8px;
+  font-size: 11px;
+  padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--line);
   background: #eef2f6;
+  white-space: nowrap;
 }
 .badge.fatal { color: var(--bad); background: var(--bad-bg); border-color: #efb4ae; }
-ol.limits { padding-left: 22px; }
-ol.limits li { margin: 6px 0; }
+ol.limits { margin: 0; padding-left: 18px; font-size: 12px; }
+ol.limits li { margin: 2px 0; }
 footer {
-  margin-top: 36px;
-  padding-top: 14px;
+  margin-top: 12px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 11.5px;
 }
 @media print {
   body { background: #fff; }

@@ -61,12 +61,12 @@ impl Algorithm {
         (self.digest_bits() / 8) as usize
     }
 
-    /// Standard reference for the algorithm (used in reports; accurate FIPS wording).
+    /// Standard reference for the algorithm, as shown in reports.
     pub const fn standard_reference(self) -> &'static str {
         match self {
             Algorithm::Sha256 | Algorithm::Sha384 | Algorithm::Sha512 => "NIST FIPS 180-4",
             Algorithm::Sha3_256 | Algorithm::Sha3_384 | Algorithm::Sha3_512 => "NIST FIPS 202",
-            Algorithm::Sm3 => "GB/T 32905-2016（中国国密标准，非 NIST FIPS）",
+            Algorithm::Sm3 => "GB/T 32905-2016",
         }
     }
 

@@ -4,8 +4,8 @@
 //! title bar. The window is sized as "main content + this column" (see
 //! `gui.rs`), so the details box keeps the width it was designed for. A card
 //! shows values only — target, algorithms, report, state — and carries its own
-//! start/stop button. Only one task runs at a time; the other cards stay
-//! queued.
+//! start/stop button. A card that cannot start right now joins the pending
+//! queue and is started by the scheduler as soon as a slot frees up.
 
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ const BUTTON_HEIGHT: f32 = 28.0;
 struct CardActions {
     start: Option<u64>,
     stop: Option<u64>,
+    dequeue: Option<u64>,
     followup: Option<u64>,
     detail: Option<u64>,
     start_all: bool,
@@ -52,16 +53,13 @@ pub(crate) fn show(app: &mut DiskHashApp, ctx: &egui::Context) {
 
             let footer_height = 32.0;
             let scroll_height = (ui.available_height() - footer_height - space::XS).max(80.0);
-            let any_running = !app.running.is_empty();
             egui::ScrollArea::vertical()
                 .id_salt("task_list_scroll")
                 .auto_shrink([false, false])
                 .max_height(scroll_height)
                 .show(ui, |ui| {
                     for task in &app.tasks {
-                        let active = app.running.contains_key(&task.id);
-                        let running = app.running.get(&task.id);
-                        task_card(ui, &p, task, active, running, any_running, &mut actions);
+                        task_card(ui, &p, app, task, &mut actions);
                         ui.add_space(space::SM);
                     }
                 });
@@ -81,6 +79,9 @@ pub(crate) fn show(app: &mut DiskHashApp, ctx: &egui::Context) {
     if let Some(id) = actions.stop {
         app.request_cancel(id);
     }
+    if let Some(id) = actions.dequeue {
+        app.dequeue_task(id);
+    }
     if let Some(id) = actions.followup {
         app.open_task_followup(id);
     }
@@ -92,13 +93,15 @@ pub(crate) fn show(app: &mut DiskHashApp, ctx: &egui::Context) {
 fn task_card(
     ui: &mut egui::Ui,
     p: &crate::theme::Palette,
+    app: &DiskHashApp,
     task: &TaskItem,
-    active: bool,
-    running: Option<&RunningTask>,
-    any_running: bool,
     actions: &mut CardActions,
 ) {
-    let (status, tone) = status_of(task, active, running);
+    let active = app.running.contains_key(&task.id);
+    let running = app.running.get(&task.id);
+    let queued = app.is_queued(task.id);
+    let queue_busy = app.queue_busy();
+    let (status, tone) = status_of(task, active, running, queued);
     let (fg, _) = tone.colors(p);
 
     egui::Frame::new()
@@ -181,31 +184,55 @@ fn task_card(
                 {
                     actions.stop = Some(task.id);
                 }
+            } else if queued {
+                if widgets::secondary_button_sized(
+                    ui,
+                    p,
+                    "移出待办",
+                    true,
+                    egui::vec2(width, BUTTON_HEIGHT),
+                )
+                .clicked()
+                {
+                    actions.dequeue = Some(task.id);
+                }
             } else if task.outcome == Some(TaskState::Completed) {
                 // A finished card is not waiting for anything: its main action
                 // is a quiet "run it again", styled like the other card
                 // actions instead of the accent button.
+                let label = if queue_busy {
+                    "加入待办"
+                } else {
+                    "重新计算"
+                };
                 if widgets::secondary_button_sized(
                     ui,
                     p,
-                    "重新计算",
-                    !any_running,
+                    label,
+                    true,
                     egui::vec2(width, BUTTON_HEIGHT),
                 )
                 .clicked()
                 {
                     actions.start = Some(task.id);
                 }
-            } else if widgets::primary_button_sized(
-                ui,
-                p,
-                "开始计算",
-                !any_running,
-                egui::vec2(width, BUTTON_HEIGHT),
-            )
-            .clicked()
-            {
-                actions.start = Some(task.id);
+            } else {
+                let label = if queue_busy {
+                    "加入待办"
+                } else {
+                    "开始计算"
+                };
+                if widgets::primary_button_sized(
+                    ui,
+                    p,
+                    label,
+                    true,
+                    egui::vec2(width, BUTTON_HEIGHT),
+                )
+                .clicked()
+                {
+                    actions.start = Some(task.id);
+                }
             }
         });
 }
@@ -268,9 +295,15 @@ fn report_text(task: &TaskItem) -> &'static str {
     }
 }
 
-/// `未计算` before the first run, the estimated remaining time while running,
-/// and the terminal state afterwards.
-fn status_of(task: &TaskItem, active: bool, running: Option<&RunningTask>) -> (String, Tone) {
+/// `待办` while the card waits in the pending queue, `未计算` before the first
+/// run, the estimated remaining time while running, and the terminal state
+/// afterwards.
+fn status_of(
+    task: &TaskItem,
+    active: bool,
+    running: Option<&RunningTask>,
+    queued: bool,
+) -> (String, Tone) {
     if active {
         let eta = running
             .and_then(|task| task.progress.as_ref())
@@ -287,6 +320,9 @@ fn status_of(task: &TaskItem, active: bool, running: Option<&RunningTask>) -> (S
             ),
             _ => ("计算中".to_string(), Tone::Info),
         };
+    }
+    if queued {
+        return ("待办".to_string(), Tone::Info);
     }
     match task.outcome {
         None => ("未计算".to_string(), Tone::Neutral),

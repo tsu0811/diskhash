@@ -123,6 +123,9 @@ pub(crate) struct IdentityRejection {
 pub(crate) const INDETERMINATE_CONFIRMATION_TEXT: &str =
     "无法可靠验证当前磁盘与任务创建时的设备身份，是否仍要继续？";
 
+/// Shown when a task joins the pending queue instead of starting right away.
+pub(crate) const QUEUED_NOTICE: &str = "已加入待办队列，将在当前任务结束后自动开始。";
+
 #[derive(Clone)]
 pub(crate) struct IdentityConfirmation {
     pub(crate) task_id: u64,
@@ -146,9 +149,12 @@ impl BatchMode {
     }
 }
 
-/// State for the "全部计算" batch. `waiting` is in task-list order; `active`
-/// contains tasks launched by this batch, so a user-started task cannot be
-/// stepped on by the batch scheduler.
+/// State for the scheduler. `waiting` is the pending queue in task-list order;
+/// `active` contains the tasks this scheduler launched, so a user-started task
+/// cannot be stepped on by the scheduler.
+///
+/// The same record backs both "全部计算" and the queue a task joins when it is
+/// added or started while another task is running.
 pub(crate) struct BatchRun {
     pub(crate) mode: BatchMode,
     pub(crate) waiting: VecDeque<u64>,
@@ -494,8 +500,10 @@ impl DiskHashApp {
 
     // ───────────────────────────── 任务控制 ─────────────────────────────
 
-    /// Queue the current selection as a new task card. Nothing is started and
-    /// no confirmation is asked for: the card carries its own start button.
+    /// Queue the current selection as a new task card. No confirmation is asked
+    /// for: when nothing is running the card waits for its own start button,
+    /// and when the scheduler is busy the card joins the pending queue and
+    /// starts on its own.
     pub(crate) fn add_task(&mut self) {
         let Some(snapshot) = self.selected_snapshot.clone() else {
             self.notice = Some(("请先在左侧选择一块物理磁盘。".to_string(), true));
@@ -558,6 +566,53 @@ impl DiskHashApp {
             result: None,
             report_status: ReportStatus::NotRequested,
         });
+        if self.queue_busy() {
+            self.enqueue_task(id);
+            self.notice = Some((QUEUED_NOTICE.to_string(), false));
+        }
+    }
+
+    /// `true` while a task is running or the pending queue still holds work, so
+    /// a new request must be queued instead of started immediately.
+    pub(crate) fn queue_busy(&self) -> bool {
+        !self.running.is_empty()
+            || self
+                .batch
+                .as_ref()
+                .is_some_and(|batch| !batch.waiting.is_empty())
+    }
+
+    /// `true` when the card is waiting in the pending queue.
+    pub(crate) fn is_queued(&self, id: u64) -> bool {
+        self.batch
+            .as_ref()
+            .is_some_and(|batch| batch.waiting.contains(&id))
+    }
+
+    fn enqueue_task(&mut self, id: u64) {
+        if self.running.contains_key(&id) || self.is_queued(id) {
+            return;
+        }
+        let mode = self.batch_mode;
+        self.batch
+            .get_or_insert_with(|| BatchRun {
+                mode,
+                waiting: VecDeque::new(),
+                active: HashSet::new(),
+            })
+            .waiting
+            .push_back(id);
+    }
+
+    /// Take a card out of the pending queue; it goes back to "未计算".
+    pub(crate) fn dequeue_task(&mut self, id: u64) {
+        let Some(batch) = self.batch.as_mut() else {
+            return;
+        };
+        batch.waiting.retain(|queued| *queued != id);
+        if batch.waiting.is_empty() && batch.active.is_empty() {
+            self.batch = None;
+        }
     }
 
     /// Follow-up action of a finished card: reveal the HTML report in its
@@ -594,15 +649,21 @@ impl DiskHashApp {
         self.apply_finished(result, status);
     }
 
-    /// Start one queued task. Manual start preserves the original single-task
-    /// interlock; batching uses the device-level scheduler below.
+    /// Start one task card. When nothing is running it starts immediately;
+    /// while the scheduler is busy it joins the pending queue instead, so list
+    /// order is preserved and the card runs on its own once a slot frees up.
     pub(crate) fn start_task(&mut self, id: u64) {
-        if !self.running.is_empty() {
+        if self.running.contains_key(&id) || self.is_queued(id) {
             return;
         }
         let Some(task) = self.tasks.iter().find(|task| task.id == id).cloned() else {
             return;
         };
+        if self.queue_busy() {
+            self.enqueue_task(id);
+            self.notice = Some((QUEUED_NOTICE.to_string(), false));
+            return;
+        }
         if let Some(queued) = self.tasks.iter_mut().find(|queued| queued.id == id) {
             reset_task_for_rerun(queued);
         }
@@ -659,8 +720,12 @@ impl DiskHashApp {
         // members. That keeps them classified as batch tasks, so cancelling
         // does not open one result modal per finished worker and the
         // scheduler cannot launch the next queued task.
-        if let Some(batch) = self.batch.as_mut() {
+        let drained = self.batch.as_mut().is_some_and(|batch| {
             batch.waiting.clear();
+            batch.active.is_empty()
+        });
+        if drained {
+            self.batch = None;
         }
         for task in self.running.values() {
             task.cancel.store(true, Ordering::SeqCst);
@@ -752,12 +817,13 @@ impl DiskHashApp {
         self.start_next_batch_tasks();
     }
 
+    /// A queued task can be started as soon as it is not already running. A
+    /// completed card may sit in the queue on purpose: it was queued for a
+    /// re-run, and `launch_task_by_id` clears its previous outcome first.
     fn task_is_batch_waiting(&self, id: u64) -> bool {
-        self.tasks.iter().any(|task| {
-            task.id == id
-                && task.outcome != Some(ContractState::Completed)
-                && !self.running.contains_key(&id)
-        })
+        self.tasks
+            .iter()
+            .any(|task| task.id == id && !self.running.contains_key(&id))
     }
 
     fn start_next_batch_tasks(&mut self) {

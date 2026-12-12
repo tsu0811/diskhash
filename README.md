@@ -117,7 +117,7 @@ Copyright 2026 tsu0811
 
 ## 版本
 
-- 应用版本：1.1.0
+- 应用版本：1.1.1
 - 报告 schema：1.1
 - CLI JSON 摘要 schema：1.1
 - Release 构建不启用 `mock`/`screenshot` feature

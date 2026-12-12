@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "diskhash-app"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "clap",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "diskhash-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "hex",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "diskhash-gui"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "diskhash-core",

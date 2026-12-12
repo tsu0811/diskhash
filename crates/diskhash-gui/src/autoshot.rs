@@ -18,6 +18,8 @@ pub struct AutoShot {
     phase: u8,
     phase_started: Instant,
     requested: bool,
+    /// Card the `queue_auto` scenario is waiting to see start.
+    queued_id: Option<u64>,
 }
 
 impl AutoShot {
@@ -32,6 +34,7 @@ impl AutoShot {
             phase: 0,
             phase_started: now,
             requested: false,
+            queued_id: None,
         })
     }
 
@@ -197,6 +200,65 @@ impl AutoShot {
                     && self.phase_started.elapsed() >= Duration::from_millis(900)
                 {
                     self.request(ctx);
+                }
+            }
+            "queue" => {
+                if self.phase == 0 && !app.scanning && app.phase_ready() {
+                    add_task(app, 0);
+                    if let Some(task) = app.tasks.last() {
+                        app.start_task(task.id);
+                    }
+                    self.phase = 1;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 1
+                    && app
+                        .running
+                        .values()
+                        .any(|running| running.progress.is_some())
+                    && self.phase_started.elapsed() >= Duration::from_millis(600)
+                {
+                    add_task(app, 1);
+                    self.phase = 2;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 2 && self.phase_started.elapsed() >= Duration::from_millis(400) {
+                    self.request(ctx);
+                }
+            }
+            "queue_auto" => {
+                if self.phase == 0 && !app.scanning && app.phase_ready() {
+                    add_task(app, 0);
+                    if let Some(task) = app.tasks.last() {
+                        app.start_task(task.id);
+                    }
+                    self.phase = 1;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 1
+                    && app
+                        .running
+                        .values()
+                        .any(|running| running.progress.is_some())
+                    && self.phase_started.elapsed() >= Duration::from_millis(600)
+                {
+                    add_task(app, 1);
+                    self.queued_id = app.tasks.last().map(|task| task.id);
+                    self.phase = 2;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 2 {
+                    let started = self.queued_id.is_some_and(|id| {
+                        app.running
+                            .get(&id)
+                            .is_some_and(|running| running.progress.is_some())
+                    });
+                    if started && self.phase_started.elapsed() >= Duration::from_millis(500) {
+                        self.request(ctx);
+                    } else if self.phase_started.elapsed() >= Duration::from_secs(60) {
+                        eprintln!("AUTOSHOT queue_auto timed out: the queued task never started");
+                        std::process::exit(3);
+                    }
                 }
             }
             "result" | "partition_result" | "identity_mismatch" | "identity_indeterminate" => {
