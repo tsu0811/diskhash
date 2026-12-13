@@ -261,6 +261,52 @@ impl AutoShot {
                     }
                 }
             }
+            "remove_running" => {
+                if self.phase == 0 && !app.scanning && app.phase_ready() {
+                    add_task(app, 0);
+                    add_task(app, 1);
+                    if let Some(task) = app.tasks.first() {
+                        app.start_task(task.id);
+                    }
+                    self.phase = 1;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 1
+                    && app
+                        .running
+                        .values()
+                        .any(|running| running.progress.is_some())
+                    && self.phase_started.elapsed() >= Duration::from_millis(600)
+                {
+                    // Remove the running card and the queued one; only the
+                    // second card must survive.
+                    if let Some(task) = app.tasks.first() {
+                        let id = task.id;
+                        app.remove_task(id);
+                    }
+                    if let Some(task) = app.tasks.last() {
+                        let id = task.id;
+                        app.remove_task(id);
+                    }
+                    self.phase = 2;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 2 {
+                    if app.running.is_empty()
+                        && app.tasks.is_empty()
+                        && self.phase_started.elapsed() >= Duration::from_millis(400)
+                    {
+                        self.request(ctx);
+                    } else if self.phase_started.elapsed() >= Duration::from_secs(30) {
+                        eprintln!(
+                            "AUTOSHOT remove_running timed out: running={} tasks={}",
+                            app.running.len(),
+                            app.tasks.len()
+                        );
+                        std::process::exit(3);
+                    }
+                }
+            }
             "result" | "partition_result" | "identity_mismatch" | "identity_indeterminate" => {
                 if self.phase == 0 && !app.scanning && app.phase_ready() {
                     if self.scenario == "partition_result" && !app.partitions().is_empty() {

@@ -203,6 +203,9 @@ pub(crate) struct DiskHashApp {
     /// Batch scheduler state, if "全部计算" is active.
     pub(crate) batch: Option<BatchRun>,
     pub(crate) batch_mode: BatchMode,
+    /// Cards the user removed while their task was still running. The card is
+    /// dropped once the worker reaches a terminal state and has been joined.
+    removing: HashSet<u64>,
 
     pub(crate) last_result: Option<ContractResult>,
     pub(crate) last_report_status: ReportStatus,
@@ -268,6 +271,7 @@ impl DiskHashApp {
             next_task_id: 1,
             batch: None,
             batch_mode: BatchMode::Sequential,
+            removing: HashSet::new(),
             last_result: None,
             last_report_status: ReportStatus::NotRequested,
             report_options: support::report_options(),
@@ -612,6 +616,29 @@ impl DiskHashApp {
         batch.waiting.retain(|queued| *queued != id);
         if batch.waiting.is_empty() && batch.active.is_empty() {
             self.batch = None;
+        }
+    }
+
+    /// Remove a card from the task list. A running task is cancelled first and
+    /// its card disappears once the worker has reached a terminal state, so a
+    /// worker thread is never left holding a device handle for a card that is
+    /// no longer on screen.
+    pub(crate) fn remove_task(&mut self, id: u64) {
+        if self.running.contains_key(&id) {
+            self.removing.insert(id);
+            self.request_cancel(id);
+            self.notice = Some(("正在取消任务，取消完成后移除该卡片。".to_string(), false));
+            return;
+        }
+        self.drop_task_card(id);
+    }
+
+    fn drop_task_card(&mut self, id: u64) {
+        self.tasks.retain(|task| task.id != id);
+        self.dequeue_task(id);
+        self.removing.remove(&id);
+        if self.hash_modal_task == Some(id) {
+            self.hash_modal_task = None;
         }
     }
 
@@ -1038,6 +1065,12 @@ impl DiskHashApp {
         if let Some(batch) = self.batch.as_mut() {
             batch.active.remove(&id);
         }
+        if self.removing.contains(&id) {
+            // The user removed this card while it was running: no result modal
+            // and no card, the worker has already been joined above.
+            self.drop_task_card(id);
+            return;
+        }
         if batch_member {
             self.last_result = Some((*result).clone());
             self.last_report_status = report_status;
@@ -1063,6 +1096,10 @@ impl DiskHashApp {
         }
         if let Some(batch) = self.batch.as_mut() {
             batch.active.remove(&id);
+        }
+        if self.removing.contains(&id) {
+            self.drop_task_card(id);
+            return;
         }
         self.notice = Some(("任务线程意外结束，未获得结果。".to_string(), true));
     }

@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use diskhash_core::task::TaskState;
-use diskhash_core::util::human_duration;
+use diskhash_core::util::{human_bytes, human_duration};
 use eframe::egui::{self, Margin, RichText, Stroke};
 
 use crate::app::{BatchMode, DiskHashApp, RunningTask, TaskItem};
@@ -21,6 +21,8 @@ use crate::widgets::{self, Tone};
 /// at the smaller card font.
 pub(crate) const PANEL_WIDTH: f32 = 264.0;
 const BUTTON_HEIGHT: f32 = 28.0;
+/// Side of the circled-minus button in the card's top-right corner.
+const REMOVE_BUTTON: f32 = 18.0;
 
 /// What the cards asked for this frame; applied after the panel is drawn.
 #[derive(Default)]
@@ -28,6 +30,7 @@ struct CardActions {
     start: Option<u64>,
     stop: Option<u64>,
     dequeue: Option<u64>,
+    remove: Option<u64>,
     followup: Option<u64>,
     detail: Option<u64>,
     start_all: bool,
@@ -82,6 +85,9 @@ pub(crate) fn show(app: &mut DiskHashApp, ctx: &egui::Context) {
     if let Some(id) = actions.dequeue {
         app.dequeue_task(id);
     }
+    if let Some(id) = actions.remove {
+        app.remove_task(id);
+    }
     if let Some(id) = actions.followup {
         app.open_task_followup(id);
     }
@@ -113,7 +119,15 @@ fn task_card(
         .corner_radius(RADIUS)
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
-            value_line(ui, RichText::new(target_text(task)).small().strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if remove_button(ui, p).clicked() {
+                    actions.remove = Some(task.id);
+                }
+                ui.add_space(space::XS);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    value_line(ui, RichText::new(target_text(task)).small().strong());
+                });
+            });
             value_line(ui, RichText::new(algorithms_text(task)).small());
             value_line(
                 ui,
@@ -268,6 +282,36 @@ fn value_line(ui: &mut egui::Ui, text: RichText) {
     ui.add(egui::Label::new(text).wrap().sense(egui::Sense::hover()));
 }
 
+/// Circled-minus button for the card's top-right corner. The glyph is painted
+/// instead of typeset so it never depends on the installed fonts covering
+/// U+2296.
+fn remove_button(ui: &mut egui::Ui, p: &crate::theme::Palette) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(REMOVE_BUTTON, REMOVE_BUTTON),
+        egui::Sense::click(),
+    );
+    if ui.is_rect_visible(rect) {
+        let color = if response.hovered() {
+            p.ink
+        } else {
+            p.ink_muted
+        };
+        let stroke = Stroke::new(1.3_f32, color);
+        let center = rect.center();
+        let radius = rect.width() * 0.5 - 1.5;
+        ui.painter().circle_stroke(center, radius, stroke);
+        let half = radius * 0.55;
+        ui.painter().line_segment(
+            [
+                center - egui::vec2(half, 0.0),
+                center + egui::vec2(half, 0.0),
+            ],
+            stroke,
+        );
+    }
+    response.on_hover_text("取消并从列表中移除该任务")
+}
+
 /// `PhysicalDriveN`, followed by the partition when one was selected.
 pub(crate) fn target_text(task: &TaskItem) -> String {
     let mut text = format!("PhysicalDrive{}", task.snapshot.device_number);
@@ -295,9 +339,9 @@ fn report_text(task: &TaskItem) -> &'static str {
     }
 }
 
-/// `待办` while the card waits in the pending queue, `未计算` before the first
-/// run, the estimated remaining time while running, and the terminal state
-/// afterwards.
+/// `待办` while the card waits in the pending queue, the real-time speed and
+/// the estimated remaining time while running, `未计算` before the first run
+/// and the terminal state afterwards.
 fn status_of(
     task: &TaskItem,
     active: bool,
@@ -305,21 +349,20 @@ fn status_of(
     queued: bool,
 ) -> (String, Tone) {
     if active {
-        let eta = running
-            .and_then(|task| task.progress.as_ref())
-            .and_then(|progress| progress.eta_seconds);
-        return match eta {
-            Some(seconds) if seconds.is_finite() => (
-                format!(
-                    "剩余 {}",
-                    human_duration(Duration::from_secs_f64(
-                        seconds.clamp(0.0, 86_400.0 * 365.0)
-                    ))
-                ),
-                Tone::Info,
-            ),
-            _ => ("计算中".to_string(), Tone::Info),
+        let Some(progress) = running.and_then(|task| task.progress.as_ref()) else {
+            return ("计算中".to_string(), Tone::Info);
         };
+        let speed = human_bytes(progress.instant_bytes_per_second.max(0.0) as u64);
+        let tail = match progress.eta_seconds {
+            Some(seconds) if seconds.is_finite() => format!(
+                "剩余 {}",
+                human_duration(Duration::from_secs_f64(
+                    seconds.clamp(0.0, 86_400.0 * 365.0)
+                ))
+            ),
+            _ => "计算中".to_string(),
+        };
+        return (format!("{speed}/s · {tail}"), Tone::Info);
     }
     if queued {
         return ("待办".to_string(), Tone::Info);
