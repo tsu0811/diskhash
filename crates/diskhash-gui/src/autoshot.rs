@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
+use diskhash_core::task::{ReadErrorPolicy, FINE_MIN_READ_UNIT};
+
 use crate::app::{BatchMode, DiskHashApp};
 
 pub struct AutoShot {
@@ -325,6 +327,63 @@ impl AutoShot {
                 }
                 if self.phase == 2 && self.phase_started.elapsed() >= Duration::from_millis(600) {
                     self.request(ctx);
+                }
+            }
+            "advanced" => {
+                if self.phase == 0 && !app.scanning && app.phase_ready() {
+                    app.advanced_modal_open = true;
+                    self.phase = 1;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 1 && self.phase_started.elapsed() >= Duration::from_millis(600) {
+                    self.request(ctx);
+                }
+            }
+            "zero_fill" => {
+                if self.phase == 0 && !app.scanning && app.phase_ready() {
+                    app.read_error_policy = ReadErrorPolicy::ZeroFillAndContinue;
+                    app.min_read_unit = FINE_MIN_READ_UNIT;
+                    app.add_task();
+                    if let Some(task) = app.tasks.last() {
+                        app.start_task(task.id);
+                    }
+                    self.phase = 1;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 1 && app.result_modal_open {
+                    self.phase = 2;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 2 && self.phase_started.elapsed() >= Duration::from_millis(700) {
+                    self.request(ctx);
+                }
+                if self.phase == 1 && self.phase_started.elapsed() >= Duration::from_secs(30) {
+                    eprintln!("AUTOSHOT zero_fill timed out: no result modal");
+                    std::process::exit(3);
+                }
+            }
+            "zero_fill_card" => {
+                if self.phase == 0 && !app.scanning && app.phase_ready() {
+                    app.read_error_policy = ReadErrorPolicy::ZeroFillAndContinue;
+                    app.min_read_unit = FINE_MIN_READ_UNIT;
+                    app.add_task();
+                    if let Some(task) = app.tasks.last() {
+                        app.start_task(task.id);
+                    }
+                    self.phase = 1;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 1 && app.result_modal_open {
+                    app.result_modal_open = false;
+                    self.phase = 2;
+                    self.phase_started = Instant::now();
+                }
+                if self.phase == 2 && self.phase_started.elapsed() >= Duration::from_millis(500) {
+                    self.request(ctx);
+                }
+                if self.phase == 1 && self.phase_started.elapsed() >= Duration::from_secs(30) {
+                    eprintln!("AUTOSHOT zero_fill_card timed out: no result modal");
+                    std::process::exit(3);
                 }
             }
             "cancel" => {

@@ -122,11 +122,18 @@ fn ready_summary(app: &DiskHashApp) -> Option<String> {
             snapshot.size_bytes,
         ),
     };
+    let policy = match app.read_error_policy {
+        diskhash_core::task::ReadErrorPolicy::ZeroFillAndContinue => {
+            " · 零填充容错（坏块以 0x00 填充后继续）"
+        }
+        diskhash_core::task::ReadErrorPolicy::Strict => "",
+    };
     Some(format!(
-        "目标 {} · {} · {} 种算法 · 块大小 {} MiB",
+        "目标 {} · {} · {} 种算法 · 单次读取 {} MiB{}",
         target,
         human_bytes(bytes),
         app.selected_algorithms().len(),
-        app.block_size_mib
+        app.block_size_mib,
+        policy
     ))
 }

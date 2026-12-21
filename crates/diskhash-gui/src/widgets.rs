@@ -494,17 +494,18 @@ pub fn path_field(
         .inner
 }
 
-/// One metric tile: muted caption over a strong value.
-pub fn metric(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str) {
+/// A metric tile of a fixed width. The value wraps inside the tile instead of
+/// stretching it, so a row of tiles can never widen its parent.
+pub fn metric_sized(ui: &mut egui::Ui, p: &Palette, label: &str, value: &str, width: f32) {
     egui::Frame::new()
         .fill(p.bg_window)
         .corner_radius(RADIUS)
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.set_min_width(104.0);
-            ui.label(RichText::new(label).small().color(p.ink_muted));
+            ui.set_width((width - 20.0).max(40.0));
+            ui.add(egui::Label::new(RichText::new(label).small().color(p.ink_muted)).wrap());
             ui.add_space(2.0);
-            ui.label(RichText::new(value).strong());
+            ui.add(egui::Label::new(RichText::new(value).strong()).wrap());
         });
 }
 

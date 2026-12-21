@@ -66,6 +66,30 @@ pub(crate) fn identity_confirmation(app: &mut DiskHashApp, ctx: &egui::Context) 
     }
 }
 
+/// The one read option that rarely matters: how finely a bad region is
+/// isolated before it is given up on.
+pub(crate) fn advanced_settings(app: &mut DiskHashApp, ctx: &egui::Context) {
+    let p = app.palette;
+    let mut close = false;
+
+    egui::Modal::new(egui::Id::new("advanced_settings_modal")).show(ctx, |ui| {
+        ui.set_width(460.0);
+        ui.label(RichText::new("高级选项").heading().strong());
+        ui.add_space(space::SM);
+        crate::panels::settings::advanced_section(app, ui, &p);
+        ui.add_space(space::LG);
+        ui.horizontal(|ui| {
+            if widgets::primary_button(ui, &p, "完成", true).clicked() {
+                close = true;
+            }
+        });
+    });
+
+    if close {
+        app.advanced_modal_open = false;
+    }
+}
+
 /// The finished task, shown as a modal instead of inside the main window.
 ///
 /// An identity rejection is rendered by its own banner here and never shows a

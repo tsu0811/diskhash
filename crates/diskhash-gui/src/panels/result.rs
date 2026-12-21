@@ -5,7 +5,9 @@
 //! "no complete digest" warning instead of any hash value.
 
 use diskhash_core::report::ReportStatus;
-use diskhash_core::task::{ReadErrorClass, ReadErrorRecord, TaskResult, TaskState};
+use diskhash_core::task::{
+    ReadErrorAction, ReadErrorClass, ReadErrorRecord, TaskResult, TaskState,
+};
 use diskhash_core::util::{human_bytes, human_duration};
 use eframe::egui::{self, RichText};
 
@@ -13,6 +15,12 @@ use crate::app::DiskHashApp;
 use crate::support;
 use crate::theme::space;
 use crate::widgets::{self, Tone};
+
+/// Metric cells per row in the read-statistics block.
+const METRICS_PER_ROW: usize = 3;
+/// Fixed cell width, chosen so three cells plus spacing stay inside the 620pt
+/// result modal.
+const METRIC_WIDTH: f32 = 190.0;
 
 pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
     let p = app.palette;
@@ -88,38 +96,94 @@ pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
 
     // ── 读取统计 ──
     ui.add_space(space::SM);
-    ui.horizontal_wrapped(|ui| {
-        widgets::metric(
-            ui,
-            &p,
-            "已读取",
-            &format!(
+    // Fixed-width cells in explicit rows: `horizontal_wrapped` does not wrap a
+    // row of frames here, and an overflowing row would stretch the whole modal
+    // past the window width.
+    let metrics = [
+        (
+            "已处理",
+            format!(
                 "{} / {}",
-                human_bytes(result.bytes_read),
+                human_bytes(result.bytes_processed()),
                 human_bytes(result.total_bytes)
             ),
-        );
-        widgets::metric(
+        ),
+        (
+            "设备实读",
+            format!(
+                "{}（{:.4}%）",
+                human_bytes(result.bytes_read),
+                result.device_percent() * 100.0
+            ),
+        ),
+        ("零填充", human_bytes(result.bytes_zero_filled)),
+        ("不可读区域", result.unreadable_ranges.len().to_string()),
+        ("耗时", human_duration(result.duration())),
+        ("读取调用", format!("{} 次", result.read_calls)),
+        ("读取错误", format!("{} 条", result.read_errors.len())),
+        ("单次读取量", human_bytes(result.block_size)),
+        ("坏块定位粒度", human_bytes(result.min_read_unit)),
+    ];
+    for row in metrics.chunks(METRICS_PER_ROW) {
+        ui.horizontal(|ui| {
+            for (label, value) in row {
+                widgets::metric_sized(ui, &p, label, value, METRIC_WIDTH);
+            }
+        });
+        ui.add_space(space::XS);
+    }
+    widgets::muted(
+        ui,
+        &p,
+        format!("读取错误策略：{}", result.read_error_policy.label_zh()),
+    );
+
+    // ── 不可读范围 ──
+    if !result.unreadable_ranges.is_empty() {
+        ui.add_space(space::SM);
+        widgets::banner(
             ui,
             &p,
-            "完成度",
-            &format!("{:.4}%", result.percent() * 100.0),
+            Tone::Warn,
+            &format!(
+                "零填充：{} 个不可读范围、{} 字节以 0x00 填充后参与摘要。该摘要对应合成数据流，不代表源介质不可读区域的真实内容。",
+                result.unreadable_ranges.len(),
+                result.bytes_zero_filled
+            ),
         );
-        widgets::metric(ui, &p, "耗时", &human_duration(result.duration()));
-        widgets::metric(ui, &p, "读取调用", &format!("{} 次", result.read_calls));
-        widgets::metric(
-            ui,
-            &p,
-            "读取错误",
-            &format!("{} 条", result.read_errors.len()),
-        );
-        widgets::metric(ui, &p, "块大小", &human_bytes(result.block_size));
-    });
+        ui.add_space(space::XS);
+        for range in &result.unreadable_ranges {
+            widgets::muted(
+                ui,
+                &p,
+                format!(
+                    "偏移 {} · 长度 {}（{}） · Win32 错误 {} · 重试 {} · 拆分深度 {} · 填充 0x{:02X}",
+                    range.offset,
+                    range.length,
+                    human_bytes(range.length),
+                    range.win32_code,
+                    range.retry_count,
+                    range.split_depth,
+                    range.fill_byte
+                ),
+            );
+        }
+    }
 
     // ── 摘要 ──
     ui.add_space(space::MD);
     if result.has_complete_hashes() {
         ui.label(RichText::new("哈希摘要").strong());
+        ui.add_space(space::XS);
+        widgets::muted(
+            ui,
+            &p,
+            if result.has_zero_fill() {
+                "摘要类型：零填充数据流摘要（设备可读字节 + 不可读范围的 0x00 填充）"
+            } else {
+                "摘要类型：原始数据流摘要"
+            },
+        );
         ui.add_space(space::XS);
         for hash in &result.hashes {
             ui.horizontal(|ui| {
@@ -159,7 +223,7 @@ pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
             widgets::muted(ui, &p, "报告：未生成。");
         }
         ReportStatus::Written { path } => {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.label(RichText::new("报告已写入").color(p.ok).strong());
                 ui.add_space(space::XS);
                 widgets::mono(ui, path.display().to_string());
@@ -192,7 +256,7 @@ pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
                 Tone::Bad,
                 &format!("报告写入失败：{}（{error}）", path.display()),
             );
-            if result.state == TaskState::Completed {
+            if result.state.is_completed() {
                 ui.add_space(space::XS);
                 widgets::muted(ui, &p, "哈希结果仍然有效并已显示；可以重试导出报告。");
             }
@@ -228,6 +292,7 @@ pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
 fn result_tone(state: TaskState) -> Tone {
     match state {
         TaskState::Completed => Tone::Ok,
+        TaskState::CompletedWithZeroFill => Tone::Warn,
         TaskState::Failed => Tone::Bad,
         TaskState::Cancelled => Tone::Warn,
         _ => Tone::Neutral,
@@ -255,38 +320,39 @@ fn target_text(result: &TaskResult) -> String {
 
 fn read_error_row(ui: &mut egui::Ui, p: &crate::theme::Palette, error: &ReadErrorRecord) {
     let record = error;
-    let (label, tone) = if record.fatal {
-        ("致命", Tone::Bad)
-    } else if record.error_class == ReadErrorClass::PartialRead {
-        ("短读", Tone::Warn)
-    } else {
-        ("可恢复", Tone::Info)
+    let (label, tone) = match record.action {
+        ReadErrorAction::Abort => ("终止", Tone::Bad),
+        ReadErrorAction::ZeroFill => ("零填充", Tone::Warn),
+        ReadErrorAction::Split => ("拆分", Tone::Info),
+        ReadErrorAction::Retry if record.error_class == ReadErrorClass::PartialRead => {
+            ("短读", Tone::Warn)
+        }
+        ReadErrorAction::Retry => ("重试", Tone::Info),
     };
     let (fg, bg) = tone.colors(p);
 
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         widgets::chip(ui, label, fg, bg);
         ui.add_space(space::XS);
         widgets::chip(ui, error.error_class.label_zh(), p.ink_muted, p.bg_window);
-        ui.add_space(space::XS);
-        widgets::wrapped(
-            ui,
-            format!(
-                "偏移 {} · 请求 {} · 实际 {} · Win32 {} · 重试 {}",
-                record.offset,
-                record.requested_bytes,
-                record
-                    .actual_bytes
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "—".to_string()),
-                record
-                    .win32_code
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "—".to_string()),
-                record.retries
-            ),
-        );
     });
+    widgets::wrapped(
+        ui,
+        format!(
+            "偏移 {} · 请求 {} · 实际 {} · Win32 {} · 重试 {}",
+            record.offset,
+            record.requested_bytes,
+            record
+                .actual_bytes
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            record
+                .win32_code
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "—".to_string()),
+            record.retries
+        ),
+    );
     let split_text = match error.split {
         Some(split) if split.depth > 0 => format!(
             "拆分深度 {} · 区域 偏移 {} 长度 {}",

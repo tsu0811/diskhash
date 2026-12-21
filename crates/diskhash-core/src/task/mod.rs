@@ -23,10 +23,126 @@ pub const DEFAULT_BLOCK_SIZE_MIB: u64 = 8;
 pub const MAX_BLOCK_SIZE_BYTES: u64 = 64 * 1024 * 1024;
 /// Bounded, auditable retry policy. The first attempt is not a retry.
 pub const MAX_RETRIES_PER_READ: u32 = 2;
-/// Bound recursive splitting so a persistently failing range cannot produce an
-/// unbounded number of I/O attempts.
-pub const MAX_SPLIT_DEPTH: u32 = 8;
+/// Hard safety ceiling for recursive splitting. The real lower bound is
+/// [`HashTaskConfig::min_read_unit`], which stops the chain as soon as a range
+/// is no longer larger than the configured granularity; this only keeps a
+/// pathological configuration from recursing without end.
+pub const MAX_SPLIT_DEPTH: u32 = 32;
 const RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Default smallest range the recovery chain will attempt to read.
+pub const DEFAULT_MIN_READ_UNIT: u64 = 32 * 1024;
+/// Finer granularity offered by the GUI / CLI.
+pub const FINE_MIN_READ_UNIT: u64 = 4 * 1024;
+/// Upper bound accepted for a configured minimum read unit.
+pub const MAX_MIN_READ_UNIT: u64 = 64 * 1024 * 1024;
+/// Fixed zero buffer reused for every fill, so a bad region never allocates.
+const ZERO_BUFFER_SIZE: usize = 64 * 1024;
+/// Cap on retained detailed read-error records. The final unreadable ranges
+/// are always kept in full; only the per-attempt log is bounded.
+pub const MAX_READ_ERROR_RECORDS: usize = 4096;
+
+/// Win32 codes that may be replaced by zero fill once the recovery chain is
+/// exhausted. Only verified media read faults belong here: a device that
+/// disappeared, a denied handle or an unknown code is not a bad sector.
+pub const ZERO_FILLABLE_WIN32_CODES: [u32; 3] = [
+    23, // ERROR_CRC
+    27, // ERROR_SECTOR_NOT_FOUND
+    30, // ERROR_READ_FAULT
+];
+
+/// `true` when a failed read with this Win32 code may be zero-filled.
+pub fn is_zero_fillable(code: u32) -> bool {
+    ZERO_FILLABLE_WIN32_CODES.contains(&code)
+}
+
+/// What the runner did after a read attempt failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadErrorAction {
+    Retry,
+    Split,
+    ZeroFill,
+    #[default]
+    Abort,
+}
+
+impl ReadErrorAction {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            ReadErrorAction::Retry => "重试",
+            ReadErrorAction::Split => "拆分",
+            ReadErrorAction::ZeroFill => "零填充",
+            ReadErrorAction::Abort => "终止",
+        }
+    }
+}
+
+/// How the runner treats a range that stays unreadable after retries and
+/// splitting have been exhausted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadErrorPolicy {
+    /// v1.1 behaviour: the task fails and no complete digest is produced.
+    #[default]
+    Strict,
+    /// Record the unreadable range, feed an equal number of `0x00` bytes to
+    /// every hasher and keep reading the rest of the target.
+    ZeroFillAndContinue,
+}
+
+impl ReadErrorPolicy {
+    pub const ALL: [ReadErrorPolicy; 2] = [
+        ReadErrorPolicy::Strict,
+        ReadErrorPolicy::ZeroFillAndContinue,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReadErrorPolicy::Strict => "strict",
+            ReadErrorPolicy::ZeroFillAndContinue => "zero_fill_continue",
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            ReadErrorPolicy::Strict => "严格模式",
+            ReadErrorPolicy::ZeroFillAndContinue => "零填充容错模式",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let normalized: String = value
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| *c != '-' && *c != '_' && *c != ' ')
+            .collect();
+        match normalized.as_str() {
+            "strict" => Some(ReadErrorPolicy::Strict),
+            "zerofill" | "zerofillcontinue" | "zerofillandcontinue" => {
+                Some(ReadErrorPolicy::ZeroFillAndContinue)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A range that stayed unreadable after the whole recovery chain. Recorded
+/// once per range, never per failed attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableRange {
+    /// Absolute device offset of the range.
+    pub offset: u64,
+    pub length: u64,
+    pub win32_code: u32,
+    /// Retries performed on the final (smallest) range.
+    pub retry_count: u32,
+    /// Split depth at which the range was finally given up on.
+    pub split_depth: u32,
+    /// Byte value fed to the hashers in place of the unreadable data.
+    pub fill_byte: u8,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,6 +153,9 @@ pub enum TaskState {
     Finalizing,
     Cancelling,
     Completed,
+    /// The whole target was processed, but at least one range was replaced by
+    /// zero fill. Never presented as a plain success.
+    CompletedWithZeroFill,
     Failed,
     Cancelled,
 }
@@ -50,6 +169,7 @@ impl TaskState {
             TaskState::Finalizing => "正在完成摘要",
             TaskState::Cancelling => "正在取消",
             TaskState::Completed => "完成",
+            TaskState::CompletedWithZeroFill => "完成（含零填充）",
             TaskState::Failed => "失败",
             TaskState::Cancelled => "已取消",
         }
@@ -58,7 +178,10 @@ impl TaskState {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            TaskState::Completed | TaskState::Failed | TaskState::Cancelled
+            TaskState::Completed
+                | TaskState::CompletedWithZeroFill
+                | TaskState::Failed
+                | TaskState::Cancelled
         )
     }
 
@@ -66,6 +189,15 @@ impl TaskState {
         matches!(
             self,
             TaskState::Opening | TaskState::Reading | TaskState::Finalizing | TaskState::Cancelling
+        )
+    }
+
+    /// `true` when the task produced a complete digest over the whole target,
+    /// regardless of whether any range was zero-filled.
+    pub fn is_completed(self) -> bool {
+        matches!(
+            self,
+            TaskState::Completed | TaskState::CompletedWithZeroFill
         )
     }
 }
@@ -124,6 +256,11 @@ pub struct HashTaskConfig {
     pub expected_snapshot: Option<DeviceSnapshot>,
     /// `None` means whole disk; `Some` means the frozen partition target.
     pub partition: Option<PartitionInfo>,
+    /// How a range that stays unreadable after the recovery chain is treated.
+    pub read_error_policy: ReadErrorPolicy,
+    /// Smallest range the recovery chain will still try to read. Raised to the
+    /// device logical sector size when that is larger.
+    pub min_read_unit: u64,
 }
 
 impl HashTaskConfig {
@@ -134,7 +271,19 @@ impl HashTaskConfig {
             block_size,
             expected_snapshot: None,
             partition: None,
+            read_error_policy: ReadErrorPolicy::Strict,
+            min_read_unit: DEFAULT_MIN_READ_UNIT,
         }
+    }
+
+    pub fn with_policy(mut self, policy: ReadErrorPolicy) -> Self {
+        self.read_error_policy = policy;
+        self
+    }
+
+    pub fn with_min_read_unit(mut self, min_read_unit: u64) -> Self {
+        self.min_read_unit = min_read_unit;
+        self
     }
 
     pub fn target_for(&self, device_length: u64) -> Result<TargetRange, CoreError> {
@@ -165,6 +314,8 @@ impl HashTaskConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReadErrorClass {
+    /// A media read fault (CRC, sector not found, read fault).
+    MediaFault,
     TransientIo,
     Disconnected,
     AccessDenied,
@@ -177,6 +328,7 @@ pub enum ReadErrorClass {
 impl ReadErrorClass {
     pub fn label_zh(self) -> &'static str {
         match self {
+            ReadErrorClass::MediaFault => "介质读取错误",
             ReadErrorClass::TransientIo => "瞬时 I/O 错误",
             ReadErrorClass::Disconnected => "设备断开",
             ReadErrorClass::AccessDenied => "访问被拒绝",
@@ -209,12 +361,22 @@ pub struct ReadErrorRecord {
     pub error_class: ReadErrorClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<SplitInfo>,
+    /// What the runner did with this failed attempt.
+    #[serde(default)]
+    pub action: ReadErrorAction,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HashProgress {
     pub state: TaskState,
+    /// Bytes actually returned by the device.
     pub bytes_read: u64,
+    /// Bytes replaced by zero fill so far.
+    #[serde(default)]
+    pub bytes_zero_filled: u64,
+    /// `bytes_read + bytes_zero_filled`: what has been fed to the hashers.
+    #[serde(default)]
+    pub bytes_processed: u64,
     pub total_bytes: u64,
     pub percent: f64,
     pub instant_bytes_per_second: f64,
@@ -229,6 +391,8 @@ pub enum TaskEvent {
     DeviceOpened(DeviceSnapshot),
     Progress(HashProgress),
     ReadError(ReadErrorRecord),
+    /// A range was finally given up on and (optionally) zero-filled.
+    UnreadableRange(UnreadableRange),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,11 +401,26 @@ pub struct TaskResult {
     pub state: TaskState,
     pub device: DeviceSnapshot,
     pub hashes: Vec<HashResult>,
+    /// Bytes actually returned by the device.
     pub bytes_read: u64,
+    /// Bytes replaced by zero fill.
+    #[serde(default)]
+    pub bytes_zero_filled: u64,
     pub total_bytes: u64,
     pub block_size: u64,
     pub read_calls: u64,
     pub read_errors: Vec<ReadErrorRecord>,
+    /// Detailed per-attempt records dropped once `MAX_READ_ERROR_RECORDS` was
+    /// reached. The unreadable ranges are never truncated.
+    #[serde(default)]
+    pub read_errors_omitted: u64,
+    /// Final unreadable ranges, merged when contiguous with the same code.
+    #[serde(default)]
+    pub unreadable_ranges: Vec<UnreadableRange>,
+    #[serde(default)]
+    pub read_error_policy: ReadErrorPolicy,
+    #[serde(default)]
+    pub min_read_unit: u64,
     pub failure: Option<FailureInfo>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -259,9 +438,19 @@ pub struct TaskResult {
 
 impl TaskResult {
     pub fn has_complete_hashes(&self) -> bool {
-        self.state == TaskState::Completed
+        self.state.is_completed()
             && !self.hashes.is_empty()
             && self.hashes.iter().all(|hash| hash.complete)
+    }
+
+    /// Bytes fed to the hashers: real device data plus zero-filled ranges.
+    pub fn bytes_processed(&self) -> u64 {
+        self.bytes_read.saturating_add(self.bytes_zero_filled)
+    }
+
+    /// `true` when at least one range was replaced by zero fill.
+    pub fn has_zero_fill(&self) -> bool {
+        self.bytes_zero_filled > 0
     }
 
     pub fn duration(&self) -> Duration {
@@ -274,7 +463,13 @@ impl TaskResult {
         }
     }
 
+    /// Progress over the whole target: zero-filled bytes count as processed.
     pub fn percent(&self) -> f64 {
+        fraction(self.bytes_processed(), self.total_bytes)
+    }
+
+    /// Share of the target that really came from the device.
+    pub fn device_percent(&self) -> f64 {
         fraction(self.bytes_read, self.total_bytes)
     }
 }
@@ -284,14 +479,18 @@ fn emit_progress(
     tracker: &mut ProgressTracker,
     state: TaskState,
     bytes_read: u64,
+    bytes_zero_filled: u64,
     total_bytes: u64,
 ) {
-    let sample = tracker.sample(Instant::now(), bytes_read);
+    let processed = bytes_read.saturating_add(bytes_zero_filled);
+    let sample = tracker.sample(Instant::now(), processed);
     emit(TaskEvent::Progress(HashProgress {
         state,
         bytes_read,
+        bytes_zero_filled,
+        bytes_processed: processed,
         total_bytes,
-        percent: fraction(bytes_read, total_bytes),
+        percent: fraction(processed, total_bytes),
         instant_bytes_per_second: sample.instant_bytes_per_second,
         average_bytes_per_second: sample.average_bytes_per_second,
         elapsed_seconds: sample.elapsed_seconds,
@@ -314,7 +513,11 @@ fn classify_win32_read_code(code: u32) -> ReadErrorClass {
         5 => ReadErrorClass::AccessDenied,
         1167 => ReadErrorClass::Disconnected,
         121 => ReadErrorClass::Timeout,
-        23 | 1 | 22 | 1117 => ReadErrorClass::TransientIo,
+        // Media read faults: the region may still be recoverable by retrying
+        // or by isolating a smaller range, so they are split like transient
+        // I/O errors instead of aborting the task immediately.
+        23 | 27 | 30 => ReadErrorClass::MediaFault,
+        1 | 22 | 1117 => ReadErrorClass::TransientIo,
         3 | 1112 | 1119 => ReadErrorClass::Driver,
         _ => ReadErrorClass::Other,
     }
@@ -330,7 +533,10 @@ fn retryable(class: ReadErrorClass) -> bool {
 fn splittable(class: ReadErrorClass) -> bool {
     matches!(
         class,
-        ReadErrorClass::TransientIo | ReadErrorClass::Timeout | ReadErrorClass::Driver
+        ReadErrorClass::MediaFault
+            | ReadErrorClass::TransientIo
+            | ReadErrorClass::Timeout
+            | ReadErrorClass::Driver
     )
 }
 
@@ -339,15 +545,37 @@ enum RangeFailure {
     Fatal(FailureInfo),
 }
 
+/// Running counters of one read/hash pass.
+struct ReadStats {
+    /// Bytes actually returned by the device.
+    bytes_read: u64,
+    /// Bytes replaced by zero fill.
+    bytes_zero_filled: u64,
+    read_calls: u64,
+}
+
+impl ReadStats {
+    /// Bytes fed to the hashers so far.
+    fn processed(&self) -> u64 {
+        self.bytes_read.saturating_add(self.bytes_zero_filled)
+    }
+}
+
 struct ReadRunner<'a> {
     device: &'a mut dyn BlockDevice,
     buffer: &'a mut [u8],
+    /// Fixed zero source reused for every fill; never sized after a range.
+    zeros: &'a [u8],
     sector: u64,
+    /// Smallest range the recovery chain will still attempt to read.
+    min_unit: u64,
     total_bytes: u64,
+    policy: ReadErrorPolicy,
     collection: &'a mut HashCollection,
-    bytes_read: &'a mut u64,
-    read_calls: &'a mut u64,
+    stats: &'a mut ReadStats,
     read_errors: &'a mut Vec<ReadErrorRecord>,
+    read_errors_omitted: &'a mut u64,
+    unreadable_ranges: &'a mut Vec<UnreadableRange>,
     tracker: &'a mut ProgressTracker,
     cancel: &'a AtomicBool,
     emit: &'a mut dyn FnMut(TaskEvent),
@@ -363,13 +591,14 @@ impl ReadRunner<'_> {
         let now = Instant::now();
         if force
             || now.saturating_duration_since(*self.last_emit) >= Duration::from_millis(100)
-            || *self.bytes_read >= self.total_bytes
+            || self.stats.processed() >= self.total_bytes
         {
             emit_progress(
                 self.emit,
                 self.tracker,
                 TaskState::Reading,
-                *self.bytes_read,
+                self.stats.bytes_read,
+                self.stats.bytes_zero_filled,
                 self.total_bytes,
             );
             *self.last_emit = now;
@@ -378,7 +607,66 @@ impl ReadRunner<'_> {
 
     fn push_error(&mut self, record: ReadErrorRecord) {
         (self.emit)(TaskEvent::ReadError(record.clone()));
-        self.read_errors.push(record);
+        if self.read_errors.len() < MAX_READ_ERROR_RECORDS {
+            self.read_errors.push(record);
+        } else {
+            *self.read_errors_omitted += 1;
+        }
+    }
+
+    /// Record a finally unreadable range. Contiguous ranges that failed the
+    /// same way are merged so the report stays readable; the merged length is
+    /// exactly the sum of the parts.
+    fn push_unreadable(&mut self, range: UnreadableRange) {
+        (self.emit)(TaskEvent::UnreadableRange(range));
+        if let Some(last) = self.unreadable_ranges.last_mut() {
+            if last.offset.saturating_add(last.length) == range.offset
+                && last.win32_code == range.win32_code
+                && last.fill_byte == range.fill_byte
+            {
+                last.length = last.length.saturating_add(range.length);
+                last.retry_count = last.retry_count.max(range.retry_count);
+                last.split_depth = last.split_depth.max(range.split_depth);
+                return;
+            }
+        }
+        self.unreadable_ranges.push(range);
+    }
+
+    /// Feed exactly `len` zero bytes to every hasher, in offset order.
+    fn feed_zeros(&mut self, mut len: u64) -> Result<(), RangeFailure> {
+        while len > 0 {
+            if self.cancelled() {
+                return Err(RangeFailure::Cancelled);
+            }
+            let count = len.min(self.zeros.len() as u64) as usize;
+            self.collection.update(&self.zeros[..count]);
+            self.stats.bytes_zero_filled = self
+                .stats
+                .bytes_zero_filled
+                .checked_add(count as u64)
+                .ok_or_else(|| {
+                RangeFailure::Fatal(FailureInfo::new(
+                    FailureKind::Internal,
+                    "零填充字节计数溢出",
+                ))
+            })?;
+            len -= count as u64;
+        }
+        Ok(())
+    }
+
+    /// A failed read may only be replaced by zero fill when the policy allows
+    /// it and the error is a verified media read fault. A vanished device, a
+    /// denied handle, an unknown code or a cancellation is never a bad sector.
+    fn zero_fill_allowed(&self, error: &DeviceError) -> Option<u32> {
+        if self.policy != ReadErrorPolicy::ZeroFillAndContinue {
+            return None;
+        }
+        match error {
+            DeviceError::ReadFailed { code, .. } if is_zero_fillable(*code) => Some(*code),
+            _ => None,
+        }
     }
 
     fn read_range(
@@ -420,7 +708,7 @@ impl ReadRunner<'_> {
                 )));
             }
             let read_len = read_len as usize;
-            *self.read_calls += 1;
+            self.stats.read_calls += 1;
 
             match self
                 .device
@@ -437,6 +725,7 @@ impl ReadRunner<'_> {
                         fatal: true,
                         error_class: ReadErrorClass::Driver,
                         split: None,
+                        action: ReadErrorAction::Abort,
                     };
                     self.push_error(record);
                     return Err(RangeFailure::Fatal(FailureInfo::new(
@@ -455,6 +744,7 @@ impl ReadRunner<'_> {
                         fatal: true,
                         error_class: ReadErrorClass::Other,
                         split: None,
+                        action: ReadErrorAction::Abort,
                     };
                     self.push_error(record);
                     let end = current_start.saturating_add(remaining);
@@ -462,7 +752,7 @@ impl ReadRunner<'_> {
                         FailureKind::PrematureEof,
                         format!(
                             "提前结束：目标结束偏移 {end}，仅成功读取 {} 字节",
-                            *self.bytes_read
+                            self.stats.processed()
                         ),
                     )));
                 }
@@ -481,6 +771,7 @@ impl ReadRunner<'_> {
                             fatal: true,
                             error_class: ReadErrorClass::Other,
                             split: None,
+                            action: ReadErrorAction::Abort,
                         };
                         self.push_error(record);
                         return Err(RangeFailure::Fatal(FailureInfo::new(
@@ -492,8 +783,11 @@ impl ReadRunner<'_> {
                     let available = n - skip;
                     let take = available.min(remaining as usize);
                     self.collection.update(&self.buffer[skip..skip + take]);
-                    *self.bytes_read =
-                        self.bytes_read.checked_add(take as u64).ok_or_else(|| {
+                    self.stats.bytes_read = self
+                        .stats
+                        .bytes_read
+                        .checked_add(take as u64)
+                        .ok_or_else(|| {
                             RangeFailure::Fatal(FailureInfo::new(
                                 FailureKind::Internal,
                                 "已读取字节计数溢出",
@@ -517,6 +811,7 @@ impl ReadRunner<'_> {
                             fatal: false,
                             error_class: ReadErrorClass::PartialRead,
                             split,
+                            action: ReadErrorAction::Retry,
                         });
                         current_start += take as u64;
                         remaining -= take as u64;
@@ -534,7 +829,21 @@ impl ReadRunner<'_> {
                     let can_split = !will_retry
                         && splittable(class)
                         && depth < MAX_SPLIT_DEPTH
-                        && remaining > self.sector;
+                        && remaining > self.min_unit;
+                    let fillable_code = if will_retry || can_split {
+                        None
+                    } else {
+                        self.zero_fill_allowed(&error)
+                    };
+                    let action = if will_retry {
+                        ReadErrorAction::Retry
+                    } else if can_split {
+                        ReadErrorAction::Split
+                    } else if fillable_code.is_some() {
+                        ReadErrorAction::ZeroFill
+                    } else {
+                        ReadErrorAction::Abort
+                    };
                     let split = (will_retry || can_split || depth > 0).then_some(SplitInfo {
                         depth,
                         region_start: current_start,
@@ -547,9 +856,10 @@ impl ReadRunner<'_> {
                         win32_code: error.win32_code(),
                         message: error.to_string(),
                         retries: attempt,
-                        fatal: !(will_retry || can_split),
+                        fatal: action == ReadErrorAction::Abort,
                         error_class: class,
                         split,
+                        action,
                     };
                     self.push_error(record);
 
@@ -577,8 +887,24 @@ impl ReadRunner<'_> {
                         if left == 0 {
                             return Err(RangeFailure::Fatal(error.to_failure_info()));
                         }
+                        // Low offsets first, so the hasher input keeps the
+                        // original offset order across the split.
                         self.read_range(current_start, left, depth + 1)?;
                         self.read_range(current_start + left, remaining - left, depth + 1)?;
+                        return Ok(());
+                    }
+
+                    if let Some(code) = fillable_code {
+                        self.push_unreadable(UnreadableRange {
+                            offset: current_start,
+                            length: remaining,
+                            win32_code: code,
+                            retry_count: attempt,
+                            split_depth: depth,
+                            fill_byte: 0,
+                        });
+                        self.feed_zeros(remaining)?;
+                        self.maybe_emit_progress(false);
                         return Ok(());
                     }
 
@@ -643,10 +969,15 @@ pub fn run_hash_task_with_confirmation<O: DeviceOpener + ?Sized>(
                 device: snapshot.clone(),
                 hashes: $hashes,
                 bytes_read: $bytes,
+                bytes_zero_filled: 0,
                 total_bytes: $total,
                 block_size: config.block_size,
                 read_calls: $calls,
                 read_errors: $errors,
+                read_errors_omitted: 0,
+                unreadable_ranges: Vec::new(),
+                read_error_policy: config.read_error_policy,
+                min_read_unit: config.min_read_unit,
                 failure: $failure,
                 started_at,
                 finished_at: Some(now_utc()),
@@ -685,6 +1016,23 @@ pub fn run_hash_task_with_confirmation<O: DeviceOpener + ?Sized>(
                 format!(
                     "读取块大小 {} 字节无效（允许范围 1..={} 字节）",
                     config.block_size, MAX_BLOCK_SIZE_BYTES
+                )
+            ))
+        );
+    }
+    if config.min_read_unit == 0 || config.min_read_unit > MAX_MIN_READ_UNIT {
+        return finish!(
+            TaskState::Failed,
+            Vec::new(),
+            0,
+            target.length,
+            0,
+            Vec::new(),
+            Some(FailureInfo::new(
+                FailureKind::InvalidArgument,
+                format!(
+                    "最小读取粒度 {} 字节无效（允许范围 1..={} 字节）",
+                    config.min_read_unit, MAX_MIN_READ_UNIT
                 )
             ))
         );
@@ -879,31 +1227,72 @@ pub fn run_hash_task_with_confirmation<O: DeviceOpener + ?Sized>(
     }
 
     let sector = u64::from(opened.device.sector_size().max(1));
+    // The recovery chain never splits below the larger of the configured
+    // granularity and the device logical sector size.
+    let min_unit = config.min_read_unit.max(sector);
     let desired_buffer = (config.block_size as usize)
         .saturating_add((sector as usize).saturating_mul(2))
         .max(4096);
     let mut buffer = vec![0u8; desired_buffer];
+    let zeros = vec![0u8; ZERO_BUFFER_SIZE];
     let mut collection = HashCollection::new(config.algorithms.iter().copied());
     let mut tracker = ProgressTracker::new(start_instant, target.length);
-    let mut bytes_read: u64 = 0;
-    let mut read_calls: u64 = 0;
+    let mut stats = ReadStats {
+        bytes_read: 0,
+        bytes_zero_filled: 0,
+        read_calls: 0,
+    };
     let mut read_errors: Vec<ReadErrorRecord> = Vec::new();
+    let mut read_errors_omitted: u64 = 0;
+    let mut unreadable_ranges: Vec<UnreadableRange> = Vec::new();
     let mut last_emit = start_instant;
     let read_started = Instant::now();
     let mut cancelling_emitted = false;
 
+    macro_rules! finish_pass {
+        ($state:expr, $hashes:expr, $failure:expr) => {
+            TaskResult {
+                task_id: task_id.clone(),
+                state: $state,
+                device: snapshot.clone(),
+                hashes: $hashes,
+                bytes_read: stats.bytes_read,
+                bytes_zero_filled: stats.bytes_zero_filled,
+                total_bytes: target.length,
+                block_size: config.block_size,
+                read_calls: stats.read_calls,
+                read_errors,
+                read_errors_omitted,
+                unreadable_ranges,
+                read_error_policy: config.read_error_policy,
+                min_read_unit: min_unit,
+                failure: $failure,
+                started_at,
+                finished_at: Some(now_utc()),
+                identity: identity.clone(),
+                target,
+                partition: config.partition.clone(),
+                read_duration_ms,
+            }
+        };
+    }
+
     emit(TaskEvent::State(TaskState::Reading));
-    emit_progress(emit, &mut tracker, TaskState::Reading, 0, target.length);
+    emit_progress(emit, &mut tracker, TaskState::Reading, 0, 0, target.length);
 
     let mut runner = ReadRunner {
         device: opened.device.as_mut(),
         buffer: &mut buffer,
+        zeros: &zeros,
         sector,
+        min_unit,
         total_bytes: target.length,
+        policy: config.read_error_policy,
         collection: &mut collection,
-        bytes_read: &mut bytes_read,
-        read_calls: &mut read_calls,
+        stats: &mut stats,
         read_errors: &mut read_errors,
+        read_errors_omitted: &mut read_errors_omitted,
+        unreadable_ranges: &mut unreadable_ranges,
         tracker: &mut tracker,
         cancel,
         emit,
@@ -911,7 +1300,7 @@ pub fn run_hash_task_with_confirmation<O: DeviceOpener + ?Sized>(
     };
 
     let mut terminal: Option<(TaskState, FailureInfo)> = None;
-    while *runner.bytes_read < target.length {
+    while runner.stats.processed() < target.length {
         if runner.cancelled() {
             (runner.emit)(TaskEvent::State(TaskState::Cancelling));
             cancelling_emitted = true;
@@ -921,9 +1310,10 @@ pub fn run_hash_task_with_confirmation<O: DeviceOpener + ?Sized>(
             ));
             break;
         }
-        let remaining = target.length - *runner.bytes_read;
+        let processed = runner.stats.processed();
+        let remaining = target.length - processed;
         let block_len = remaining.min(config.block_size);
-        let block_start = target.start_offset + *runner.bytes_read;
+        let block_start = target.start_offset + processed;
         match runner.read_range(block_start, block_len, 0) {
             Ok(()) => {}
             Err(RangeFailure::Cancelled) => {
@@ -954,52 +1344,35 @@ pub fn run_hash_task_with_confirmation<O: DeviceOpener + ?Sized>(
             runner.emit,
             runner.tracker,
             state,
-            *runner.bytes_read,
+            runner.stats.bytes_read,
+            runner.stats.bytes_zero_filled,
             target.length,
         );
         (runner.emit)(TaskEvent::State(state));
-        let bytes = *runner.bytes_read;
-        let calls = *runner.read_calls;
         drop(runner);
-        return finish!(
-            state,
-            Vec::new(),
-            bytes,
-            target.length,
-            calls,
-            read_errors,
-            Some(failure)
-        );
+        return finish_pass!(state, Vec::new(), Some(failure));
     }
 
-    if *runner.bytes_read != target.length {
+    if runner.stats.processed() != target.length {
         let failure = FailureInfo::new(
             FailureKind::PrematureEof,
             format!(
-                "内部一致性检查失败：目标 {} 字节，实际 {} 字节",
-                target.length, *runner.bytes_read
+                "内部一致性检查失败：目标 {} 字节，已处理 {} 字节",
+                target.length,
+                runner.stats.processed()
             ),
         );
         emit_progress(
             runner.emit,
             runner.tracker,
             TaskState::Failed,
-            *runner.bytes_read,
+            runner.stats.bytes_read,
+            runner.stats.bytes_zero_filled,
             target.length,
         );
         (runner.emit)(TaskEvent::State(TaskState::Failed));
-        let bytes = *runner.bytes_read;
-        let calls = *runner.read_calls;
         drop(runner);
-        return finish!(
-            TaskState::Failed,
-            Vec::new(),
-            bytes,
-            target.length,
-            calls,
-            read_errors,
-            Some(failure)
-        );
+        return finish_pass!(TaskState::Failed, Vec::new(), Some(failure));
     }
 
     if runner.cancelled() {
@@ -1008,46 +1381,37 @@ pub fn run_hash_task_with_confirmation<O: DeviceOpener + ?Sized>(
             runner.emit,
             runner.tracker,
             TaskState::Cancelled,
-            *runner.bytes_read,
+            runner.stats.bytes_read,
+            runner.stats.bytes_zero_filled,
             target.length,
         );
         (runner.emit)(TaskEvent::State(TaskState::Cancelled));
-        let bytes = *runner.bytes_read;
-        let calls = *runner.read_calls;
         drop(runner);
-        return finish!(
+        return finish_pass!(
             TaskState::Cancelled,
             Vec::new(),
-            bytes,
-            target.length,
-            calls,
-            read_errors,
             Some(FailureInfo::new(FailureKind::Cancelled, "用户取消任务"))
         );
     }
 
-    let bytes = *runner.bytes_read;
-    let calls = *runner.read_calls;
+    let final_state = if runner.stats.bytes_zero_filled > 0 {
+        TaskState::CompletedWithZeroFill
+    } else {
+        TaskState::Completed
+    };
     (runner.emit)(TaskEvent::State(TaskState::Finalizing));
-    drop(runner);
-    let hashes = collection.finalize();
     emit_progress(
-        emit,
-        &mut tracker,
-        TaskState::Completed,
-        bytes,
+        runner.emit,
+        runner.tracker,
+        final_state,
+        runner.stats.bytes_read,
+        runner.stats.bytes_zero_filled,
         target.length,
     );
-    emit(TaskEvent::State(TaskState::Completed));
-    finish!(
-        TaskState::Completed,
-        hashes,
-        bytes,
-        target.length,
-        calls,
-        read_errors,
-        None
-    )
+    drop(runner);
+    let hashes = collection.finalize();
+    emit(TaskEvent::State(final_state));
+    finish_pass!(final_state, hashes, None)
 }
 
 /// Re-read the current partition layout before a partition task starts.
@@ -1604,12 +1968,35 @@ mod tests {
             fail_above_len_at: Some((200_000, 4096, 23, "模拟大块读取失败".to_string())),
             ..Default::default()
         });
-        let config = config(vec![Algorithm::Sha256, Algorithm::Sm3], 64 * 1024);
+        // The default 32 KiB floor cannot isolate a read that still fails at
+        // 32 KiB, so this only recovers with the fine granularity.
+        let config = config(vec![Algorithm::Sha256, Algorithm::Sm3], 64 * 1024)
+            .with_min_read_unit(FINE_MIN_READ_UNIT);
         let (result, _) = run(&config, &opener);
 
         assert_eq!(result.state, TaskState::Completed);
         assert_eq!(digest_map(&result), expected_map(&config.algorithms, &data));
         assert!(result.read_errors.iter().any(|error| error.split.is_some()));
+    }
+
+    #[test]
+    fn default_granularity_stops_at_the_32_kib_floor() {
+        let data = pattern(1_000_000, 88);
+        let opener = MockOpener::new(data.clone(), 512).with_behavior(MockBehavior {
+            fail_above_len_at: Some((200_000, 4096, 23, "模拟大块读取失败".to_string())),
+            ..Default::default()
+        });
+        let config = config(vec![Algorithm::Sha256], 64 * 1024);
+        let (result, _) = run(&config, &opener);
+
+        assert_eq!(result.state, TaskState::Failed);
+        assert!(result.hashes.is_empty());
+        assert_eq!(result.min_read_unit, DEFAULT_MIN_READ_UNIT);
+        // The last attempt is exactly the 32 KiB floor, never smaller.
+        let last = result.read_errors.last().unwrap();
+        assert_eq!(last.requested_bytes, DEFAULT_MIN_READ_UNIT);
+        assert_eq!(last.action, ReadErrorAction::Abort);
+        assert!(result.unreadable_ranges.is_empty());
     }
 
     #[test]
@@ -1630,7 +2017,7 @@ mod tests {
         assert!(result
             .read_errors
             .iter()
-            .any(|error| error.error_class == ReadErrorClass::TransientIo));
+            .any(|error| error.error_class == ReadErrorClass::MediaFault));
     }
 
     #[test]
@@ -1830,7 +2217,7 @@ mod tests {
     }
 
     #[test]
-    fn task_result_serializes_with_1_1_fields() {
+    fn task_result_serializes_with_1_2_fields() {
         let opener = MockOpener::new(pattern(10_000, 11), 512);
         let config = config(vec![Algorithm::Sha256], 4096);
         let (result, _) = run(&config, &opener);
@@ -1838,9 +2225,37 @@ mod tests {
         assert!(json.contains("\"state\":\"completed\""));
         assert!(json.contains("\"SHA-256\""));
         assert!(json.contains("\"target\""));
+        assert!(json.contains("\"bytes_zero_filled\":0"));
+        assert!(json.contains("\"read_error_policy\":\"strict\""));
+        assert!(json.contains("\"min_read_unit\":32768"));
         let parsed: TaskResult = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.bytes_read, result.bytes_read);
         assert_eq!(parsed.hashes.len(), 1);
+    }
+
+    #[test]
+    fn v1_1_task_result_json_still_deserializes() {
+        let opener = MockOpener::new(pattern(10_000, 11), 512);
+        let config = config(vec![Algorithm::Sha256], 4096);
+        let (result, _) = run(&config, &opener);
+        let mut value = serde_json::to_value(&result).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for key in [
+            "bytes_zero_filled",
+            "read_errors_omitted",
+            "unreadable_ranges",
+            "read_error_policy",
+            "min_read_unit",
+        ] {
+            object.remove(key);
+        }
+        let parsed: TaskResult = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.state, TaskState::Completed);
+        assert_eq!(parsed.bytes_zero_filled, 0);
+        assert_eq!(parsed.read_errors_omitted, 0);
+        assert_eq!(parsed.read_error_policy, ReadErrorPolicy::Strict);
+        assert_eq!(parsed.min_read_unit, 0);
+        assert!(parsed.unreadable_ranges.is_empty());
     }
 
     #[test]
@@ -1954,5 +2369,443 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event, TaskEvent::State(TaskState::Cancelled))));
+    }
+
+    // ---- v1.2.0 zero-fill fault tolerance -------------------------------
+
+    const MIB: u64 = 1024 * 1024;
+    const KIB: u64 = 1024;
+
+    fn bad_sector_opener(len: usize, ranges: Vec<(u64, u64, u32)>) -> MockOpener {
+        MockOpener::new(pattern(len, 1234), 512).with_behavior(MockBehavior {
+            bad_ranges: ranges,
+            ..Default::default()
+        })
+    }
+
+    fn synthetic(data: &[u8], ranges: &[(u64, u64)]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        for (offset, length) in ranges {
+            out[*offset as usize..(*offset + *length) as usize].fill(0);
+        }
+        out
+    }
+
+    fn synthetic_from_result(data: &[u8], result: &TaskResult) -> Vec<u8> {
+        let ranges: Vec<(u64, u64)> = result
+            .unreadable_ranges
+            .iter()
+            .map(|range| (range.offset, range.length))
+            .collect();
+        synthetic(data, &ranges)
+    }
+
+    /// A. No error at all: the tolerant policy must be indistinguishable from
+    /// the strict one, down to the digests and the single read pass.
+    #[test]
+    fn tolerant_policy_without_errors_matches_strict() {
+        let data = pattern(3 * 1024 * 1024 + 517, 55);
+        let algorithms = Algorithm::ALL.to_vec();
+        let opener = MockOpener::new(data.clone(), 512);
+
+        let strict = config(algorithms.clone(), MIB);
+        let (strict_result, _) = run(&strict, &opener);
+        let tolerant =
+            config(algorithms.clone(), MIB).with_policy(ReadErrorPolicy::ZeroFillAndContinue);
+        let (tolerant_result, _) = run(&tolerant, &opener);
+
+        assert_eq!(strict_result.state, TaskState::Completed);
+        assert_eq!(tolerant_result.state, TaskState::Completed);
+        assert!(!tolerant_result.has_zero_fill());
+        assert_eq!(tolerant_result.bytes_zero_filled, 0);
+        assert!(tolerant_result.unreadable_ranges.is_empty());
+        assert_eq!(
+            tolerant_result.read_errors.len(),
+            strict_result.read_errors.len()
+        );
+        assert_eq!(tolerant_result.read_calls, strict_result.read_calls);
+        assert_eq!(
+            digest_map(&tolerant_result),
+            expected_map(&algorithms, &data)
+        );
+        assert_eq!(digest_map(&tolerant_result), digest_map(&strict_result));
+    }
+
+    /// B. One 32 KiB range that never reads back.
+    #[test]
+    fn single_bad_range_fails_strict_and_zero_fills_tolerant() {
+        let len = 4 * MIB as usize;
+        let bad_offset = 2 * MIB;
+        let bad_len = 32 * KIB;
+        let opener = bad_sector_opener(len, vec![(bad_offset, bad_len, 23)]);
+        let algorithms = vec![Algorithm::Sha256, Algorithm::Sm3, Algorithm::Sha3_512];
+
+        let strict = config(algorithms.clone(), MIB);
+        let (strict_result, _) = run(&strict, &opener);
+        assert_eq!(strict_result.state, TaskState::Failed);
+        assert!(strict_result.hashes.is_empty());
+        assert!(!strict_result.has_complete_hashes());
+        assert!(strict_result.unreadable_ranges.is_empty());
+        assert_eq!(strict_result.bytes_zero_filled, 0);
+
+        let tolerant =
+            config(algorithms.clone(), MIB).with_policy(ReadErrorPolicy::ZeroFillAndContinue);
+        let (result, events) = run(&tolerant, &opener);
+
+        assert_eq!(result.state, TaskState::CompletedWithZeroFill);
+        assert!(result.state.is_completed());
+        assert!(result.has_complete_hashes());
+        assert_eq!(result.bytes_zero_filled, bad_len);
+        assert_eq!(result.bytes_read, len as u64 - bad_len);
+        assert_eq!(result.bytes_processed(), len as u64);
+        assert_eq!(result.bytes_processed(), result.total_bytes);
+        assert_eq!(
+            result.read_error_policy,
+            ReadErrorPolicy::ZeroFillAndContinue
+        );
+        assert_eq!(result.min_read_unit, DEFAULT_MIN_READ_UNIT);
+
+        assert_eq!(result.unreadable_ranges.len(), 1);
+        let range = result.unreadable_ranges[0];
+        assert_eq!(range.offset, bad_offset);
+        assert_eq!(range.length, bad_len);
+        assert_eq!(range.win32_code, 23);
+        assert_eq!(range.fill_byte, 0);
+
+        let synthetic = synthetic(&pattern(len, 1234), &[(bad_offset, bad_len)]);
+        assert_eq!(digest_map(&result), expected_map(&algorithms, &synthetic));
+        // The synthetic stream must differ from the original device content.
+        assert_ne!(
+            digest_map(&result),
+            expected_map(&algorithms, &pattern(len, 1234))
+        );
+
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, TaskEvent::State(TaskState::CompletedWithZeroFill))));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            TaskEvent::UnreadableRange(range) if range.offset == bad_offset && range.length == bad_len
+        )));
+    }
+
+    /// C. Several ranges: separate entries, contiguous same-code ones merged
+    /// with the total length preserved, every range filled exactly once.
+    #[test]
+    fn multiple_bad_ranges_are_recorded_and_merged() {
+        let len = 4 * MIB as usize;
+        let opener = bad_sector_opener(
+            len,
+            vec![
+                (MIB, 4 * KIB, 23),
+                (MIB + MIB / 2, 4 * KIB, 27),
+                (2 * MIB, 4 * KIB, 23),
+                (2 * MIB + 4 * KIB, 4 * KIB, 23),
+            ],
+        );
+        let algorithms = vec![Algorithm::Sha256];
+        let tolerant = config(algorithms.clone(), MIB)
+            .with_policy(ReadErrorPolicy::ZeroFillAndContinue)
+            .with_min_read_unit(FINE_MIN_READ_UNIT);
+        let (result, _) = run(&tolerant, &opener);
+
+        assert_eq!(result.state, TaskState::CompletedWithZeroFill);
+        assert_eq!(result.unreadable_ranges.len(), 3);
+        assert_eq!(result.unreadable_ranges[0].offset, MIB);
+        assert_eq!(result.unreadable_ranges[0].length, 4 * KIB);
+        assert_eq!(result.unreadable_ranges[0].win32_code, 23);
+        assert_eq!(result.unreadable_ranges[1].offset, MIB + MIB / 2);
+        assert_eq!(result.unreadable_ranges[1].length, 4 * KIB);
+        assert_eq!(result.unreadable_ranges[1].win32_code, 27);
+        // The two adjacent ranges with the same code became one entry.
+        assert_eq!(result.unreadable_ranges[2].offset, 2 * MIB);
+        assert_eq!(result.unreadable_ranges[2].length, 8 * KIB);
+        assert_eq!(result.unreadable_ranges[2].win32_code, 23);
+
+        let total: u64 = result
+            .unreadable_ranges
+            .iter()
+            .map(|range| range.length)
+            .sum();
+        assert_eq!(total, 16 * KIB);
+        assert_eq!(result.bytes_zero_filled, 16 * KIB);
+        assert_eq!(result.bytes_processed(), len as u64);
+
+        let synthetic = synthetic(
+            &pattern(len, 1234),
+            &[(MIB, 4 * KIB), (MIB + MIB / 2, 4 * KIB), (2 * MIB, 8 * KIB)],
+        );
+        assert_eq!(digest_map(&result), expected_map(&algorithms, &synthetic));
+    }
+
+    /// D. A range that recovers on retry must never be filled.
+    #[test]
+    fn retry_recovery_never_zero_fills() {
+        let data = pattern(1_000_000, 77);
+        let fired = Arc::new(AtomicBool::new(false));
+        let opener = MockOpener::new(data.clone(), 512).with_behavior(MockBehavior {
+            fail_once_at: Some((300_000, fired.clone(), 23, "模拟瞬时介质错误".to_string())),
+            ..Default::default()
+        });
+        let algorithms = vec![Algorithm::Sha256, Algorithm::Sm3];
+        let tolerant =
+            config(algorithms.clone(), 64 * 1024).with_policy(ReadErrorPolicy::ZeroFillAndContinue);
+        let (result, _) = run(&tolerant, &opener);
+
+        assert!(fired.load(Ordering::SeqCst));
+        assert_eq!(result.state, TaskState::Completed);
+        assert!(!result.has_zero_fill());
+        assert!(result.unreadable_ranges.is_empty());
+        assert_eq!(digest_map(&result), expected_map(&algorithms, &data));
+        let recovered = result
+            .read_errors
+            .iter()
+            .find(|error| error.win32_code == Some(23))
+            .unwrap();
+        assert_eq!(recovered.retries, 0);
+        assert_eq!(recovered.action, ReadErrorAction::Retry);
+        assert!(!recovered.fatal);
+    }
+
+    /// D. Retries are exhausted before any split, and a sub-range that reads
+    /// back is never filled.
+    #[test]
+    fn retries_are_exhausted_before_splitting_and_good_halves_are_kept() {
+        let len = 2 * MIB as usize;
+        let opener = bad_sector_opener(len, vec![(MIB, 32 * KIB, 23)]);
+        let algorithms = vec![Algorithm::Sha256];
+        let tolerant =
+            config(algorithms.clone(), MIB).with_policy(ReadErrorPolicy::ZeroFillAndContinue);
+        let (result, _) = run(&tolerant, &opener);
+
+        assert_eq!(result.state, TaskState::CompletedWithZeroFill);
+        // Every failing depth recorded exactly 1 + MAX_RETRIES_PER_READ attempts.
+        let mut by_depth: BTreeMap<u32, usize> = BTreeMap::new();
+        for error in result
+            .read_errors
+            .iter()
+            .filter(|error| error.win32_code == Some(23))
+        {
+            *by_depth
+                .entry(error.split.map(|split| split.depth).unwrap_or(0))
+                .or_default() += 1;
+        }
+        assert!(!by_depth.is_empty());
+        for (depth, attempts) in &by_depth {
+            assert_eq!(
+                *attempts,
+                1 + MAX_RETRIES_PER_READ as usize,
+                "depth {depth}"
+            );
+        }
+        // The good half of the first split was read from the device, not filled.
+        assert_eq!(result.bytes_read, len as u64 - 32 * KIB);
+        let synthetic = synthetic(&pattern(len, 1234), &[(MIB, 32 * KIB)]);
+        assert_eq!(digest_map(&result), expected_map(&algorithms, &synthetic));
+    }
+
+    /// E. Device-level and unknown failures must never become a zero-fill
+    /// completion, whatever the policy says.
+    #[test]
+    fn fatal_and_unknown_errors_are_never_zero_filled() {
+        let algorithms = vec![Algorithm::Sha256];
+
+        let disconnected = MockOpener::new(pattern(400_000, 4), 512).with_behavior(MockBehavior {
+            disconnect_at: Some(200_000),
+            ..Default::default()
+        });
+        let (result, _) = run(
+            &config(algorithms.clone(), 64 * 1024)
+                .with_policy(ReadErrorPolicy::ZeroFillAndContinue),
+            &disconnected,
+        );
+        assert_eq!(result.state, TaskState::Failed);
+        assert_eq!(result.bytes_zero_filled, 0);
+        assert!(result.unreadable_ranges.is_empty());
+        assert!(result.hashes.is_empty());
+
+        let unknown_code = MockOpener::new(pattern(400_000, 5), 512).with_behavior(MockBehavior {
+            fail_at: Some((100_000, 9999, "模拟未知错误码".to_string())),
+            ..Default::default()
+        });
+        let (result, _) = run(
+            &config(algorithms.clone(), 64 * 1024)
+                .with_policy(ReadErrorPolicy::ZeroFillAndContinue),
+            &unknown_code,
+        );
+        assert_eq!(result.state, TaskState::Failed);
+        assert_eq!(result.bytes_zero_filled, 0);
+        assert!(result.unreadable_ranges.is_empty());
+        assert!(result.read_errors.iter().any(|error| error.fatal));
+        assert!(result
+            .read_errors
+            .iter()
+            .all(|error| error.action != ReadErrorAction::ZeroFill));
+
+        let access_denied = MockOpener::new(pattern(400_000, 6), 512).with_behavior(MockBehavior {
+            fail_at: Some((100_000, 5, "模拟访问被拒绝".to_string())),
+            ..Default::default()
+        });
+        let (result, _) = run(
+            &config(algorithms.clone(), 64 * 1024)
+                .with_policy(ReadErrorPolicy::ZeroFillAndContinue),
+            &access_denied,
+        );
+        assert_eq!(result.state, TaskState::Failed);
+        assert_eq!(result.bytes_zero_filled, 0);
+        assert!(result.unreadable_ranges.is_empty());
+
+        let eof = MockOpener::new(pattern(100_000, 7), 512).with_length_override(200_000);
+        let (result, _) = run(
+            &config(algorithms.clone(), 8192).with_policy(ReadErrorPolicy::ZeroFillAndContinue),
+            &eof,
+        );
+        assert_eq!(result.state, TaskState::Failed);
+        assert_eq!(result.bytes_zero_filled, 0);
+        assert!(result.unreadable_ranges.is_empty());
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_opener = MockOpener::new(pattern(400_000, 8), 512).with_behavior(MockBehavior {
+            cancel_at: Some((200_000, cancelled.clone())),
+            ..Default::default()
+        });
+        let mut tolerant =
+            config(algorithms, 64 * 1024).with_policy(ReadErrorPolicy::ZeroFillAndContinue);
+        tolerant.expected_snapshot = Some(cancel_opener.snapshot());
+        let result = run_hash_task(&tolerant, &cancel_opener, &cancelled, &mut |_| {});
+        assert_eq!(result.state, TaskState::Cancelled);
+        assert_eq!(result.bytes_zero_filled, 0);
+        assert!(result.unreadable_ranges.is_empty());
+        assert!(result.hashes.is_empty());
+    }
+
+    /// F. Boundary conditions: short tail block, 4Kn device, granularity
+    /// raised to the sector size, and rejected configurations.
+    #[test]
+    fn boundary_conditions_for_zero_fill() {
+        let algorithms = vec![Algorithm::Sha256];
+
+        // A bad range inside the final, short block. The chain stops splitting
+        // as soon as a range is no longer larger than the granularity, so the
+        // filled region can be larger than the bad bytes themselves.
+        let len = MIB as usize + 100_000;
+        let tail_bad = MIB + 40_960;
+        let data = pattern(len, 1234);
+        let opener = bad_sector_opener(len, vec![(tail_bad, 32 * KIB, 30)]);
+        let (result, _) = run(
+            &config(algorithms.clone(), MIB).with_policy(ReadErrorPolicy::ZeroFillAndContinue),
+            &opener,
+        );
+        assert_eq!(result.state, TaskState::CompletedWithZeroFill);
+        assert!(!result.unreadable_ranges.is_empty());
+        let filled: u64 = result
+            .unreadable_ranges
+            .iter()
+            .map(|range| range.length)
+            .sum();
+        assert_eq!(result.bytes_zero_filled, filled);
+        assert_eq!(result.bytes_processed(), len as u64);
+        assert!(result
+            .unreadable_ranges
+            .iter()
+            .all(|range| range.win32_code == 30 && range.fill_byte == 0));
+        assert!(result
+            .unreadable_ranges
+            .iter()
+            .all(|range| range.offset + range.length <= len as u64));
+        assert_eq!(
+            digest_map(&result),
+            expected_map(&algorithms, &synthetic_from_result(&data, &result))
+        );
+
+        // A 4Kn device: the granularity may never drop below the sector size.
+        let opener =
+            MockOpener::new(pattern(2 * MIB as usize, 9), 4096).with_behavior(MockBehavior {
+                bad_ranges: vec![(MIB, 4096, 23)],
+                ..Default::default()
+            });
+        let (result, _) = run(
+            &config(algorithms.clone(), MIB)
+                .with_policy(ReadErrorPolicy::ZeroFillAndContinue)
+                .with_min_read_unit(1),
+            &opener,
+        );
+        assert_eq!(result.state, TaskState::CompletedWithZeroFill);
+        assert_eq!(result.min_read_unit, 4096);
+        assert_eq!(result.bytes_zero_filled, 4096);
+        assert_eq!(result.unreadable_ranges[0].length, 4096);
+
+        // Out-of-range granularity is rejected before any read.
+        for bad in [0u64, MAX_MIN_READ_UNIT + 1] {
+            let opener = MockOpener::new(pattern(100_000, 10), 512);
+            let (result, _) = run(
+                &config(algorithms.clone(), 8192).with_min_read_unit(bad),
+                &opener,
+            );
+            assert_eq!(result.state, TaskState::Failed);
+            assert_eq!(result.read_calls, 0);
+            assert_eq!(
+                result.failure.as_ref().unwrap().kind,
+                FailureKind::InvalidArgument
+            );
+        }
+    }
+
+    /// Regression against the real v1.1.1 fault sample: an 8 MiB block that
+    /// fails at 16 MiB must walk the same 8388608 → 32768 chain, record 27
+    /// attempts and give up on exactly one 32 KiB range at depth 8.
+    #[test]
+    fn real_sample_split_chain_is_reproduced() {
+        let len = 24 * MIB as usize;
+        let bad_offset = 16 * MIB;
+        let opener = bad_sector_opener(len, vec![(bad_offset, 32 * KIB, 23)]);
+        let algorithms = vec![Algorithm::Sha256];
+        let tolerant =
+            config(algorithms, 8 * MIB).with_policy(ReadErrorPolicy::ZeroFillAndContinue);
+        let (result, _) = run(&tolerant, &opener);
+
+        assert_eq!(result.state, TaskState::CompletedWithZeroFill);
+        assert_eq!(result.read_errors.len(), 27);
+        let failed: Vec<(u64, u32, u32)> = result
+            .read_errors
+            .iter()
+            .map(|error| {
+                (
+                    error.requested_bytes,
+                    error.split.map(|split| split.depth).unwrap_or(0),
+                    error.retries,
+                )
+            })
+            .collect();
+        assert_eq!(failed.first().unwrap(), &(8 * MIB, 0, 0));
+        assert_eq!(failed.last().unwrap(), &(32 * KIB, 8, 2));
+        for (index, (bytes, depth, _)) in failed.iter().enumerate() {
+            let expected_depth = (index / 3) as u32;
+            assert_eq!(*depth, expected_depth, "record {index}");
+            assert_eq!(*bytes, (8 * MIB) >> expected_depth, "record {index}");
+        }
+        assert_eq!(result.unreadable_ranges.len(), 1);
+        assert_eq!(result.unreadable_ranges[0].offset, bad_offset);
+        assert_eq!(result.unreadable_ranges[0].length, 32 * KIB);
+        assert_eq!(result.unreadable_ranges[0].split_depth, 8);
+        assert_eq!(result.unreadable_ranges[0].retry_count, 2);
+    }
+
+    /// The detailed log is bounded, but the unreadable ranges are not.
+    #[test]
+    fn detailed_error_log_is_bounded_but_ranges_are_not() {
+        let len = 8 * MIB as usize;
+        let ranges: Vec<(u64, u64, u32)> = (0..64)
+            .map(|index| (index * 128 * KIB, 32 * KIB, 23))
+            .collect();
+        let opener = bad_sector_opener(len, ranges.clone());
+        let tolerant =
+            config(vec![Algorithm::Sha256], MIB).with_policy(ReadErrorPolicy::ZeroFillAndContinue);
+        let (result, _) = run(&tolerant, &opener);
+
+        assert_eq!(result.state, TaskState::CompletedWithZeroFill);
+        assert_eq!(result.unreadable_ranges.len(), 64);
+        assert_eq!(result.bytes_zero_filled, 64 * 32 * KIB);
+        assert!(result.read_errors.len() <= MAX_READ_ERROR_RECORDS);
     }
 }

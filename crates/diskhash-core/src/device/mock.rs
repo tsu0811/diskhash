@@ -25,6 +25,11 @@ pub struct MockBehavior {
     pub fail_above_len_at: Option<(u64, usize, u32, String)>,
     /// Fail the first request that covers this offset, then allow retries.
     pub fail_once_at: Option<(u64, Arc<AtomicBool>, u32, String)>,
+    /// Byte ranges that always fail with the given Win32 code:
+    /// `(start, length, win32_code)`. A read fails when it overlaps any byte
+    /// of a range, so only splitting down to the range's own boundaries can
+    /// isolate it — exactly how a physical bad sector behaves.
+    pub bad_ranges: Vec<(u64, u64, u32)>,
     /// Simulate a slow synchronous read before returning.
     pub read_delay: Option<std::time::Duration>,
     /// Set cancellation when a read error is returned (retry-wait cancellation).
@@ -94,6 +99,18 @@ impl BlockDevice for MockDevice {
                     requested: buf.len() as u64,
                     code: *code,
                     detail: message.clone(),
+                });
+            }
+        }
+        for (start, length, code) in &self.behavior.bad_ranges {
+            let range_end = start.saturating_add(*length);
+            let read_end = offset.saturating_add(buf.len() as u64);
+            if offset < range_end && *start < read_end {
+                return Err(DeviceError::ReadFailed {
+                    offset,
+                    requested: buf.len() as u64,
+                    code: *code,
+                    detail: format!("测试：不可读扇区（{start} + {length}）"),
                 });
             }
         }

@@ -1,12 +1,55 @@
-//! Hash algorithms, the read block size and the HTML report option.
+//! Hash algorithms, the read settings row and the HTML report option.
 
 use diskhash_core::hashing::Algorithm;
-use diskhash_core::task::BLOCK_SIZE_OPTIONS_MIB;
+use diskhash_core::task::{
+    ReadErrorPolicy, BLOCK_SIZE_OPTIONS_MIB, DEFAULT_MIN_READ_UNIT, FINE_MIN_READ_UNIT,
+};
 use eframe::egui::{self, RichText};
 
 use crate::app::DiskHashApp;
 use crate::theme::{space, Palette};
 use crate::widgets::{self, Tone};
+
+/// Selectable bad-sector isolation granularities, coarse first.
+const MIN_READ_UNIT_OPTIONS: [(u64, &str); 2] = [
+    (DEFAULT_MIN_READ_UNIT, "标准 · 32 KiB"),
+    (FINE_MIN_READ_UNIT, "精细 · 4 KiB"),
+];
+
+pub(crate) fn min_read_unit_label(value: u64) -> &'static str {
+    MIN_READ_UNIT_OPTIONS
+        .iter()
+        .find(|(candidate, _)| *candidate == value)
+        .map(|(_, label)| *label)
+        .unwrap_or("自定义")
+}
+
+/// The one option that stays out of the main row: how finely a bad region is
+/// isolated before it is given up on.
+pub(crate) fn advanced_section(app: &mut DiskHashApp, ui: &mut egui::Ui, p: &Palette) {
+    ui.horizontal(|ui| {
+        ui.label("坏块定位粒度");
+        ui.add_space(space::SM);
+        egui::ComboBox::from_id_salt("min_read_unit_combo")
+            .selected_text(min_read_unit_label(app.min_read_unit))
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                for (value, label) in MIN_READ_UNIT_OPTIONS {
+                    ui.selectable_value(&mut app.min_read_unit, value, label);
+                }
+            });
+    });
+    ui.add_space(space::XS);
+    widgets::muted(
+        ui,
+        p,
+        format!(
+            "读取失败时先重试 {} 次，再按扇区对齐拆分，直到范围不大于 {} 字节；粒度越细，坏块被填充的范围越小，但读取尝试次数显著增加。",
+            diskhash_core::task::MAX_RETRIES_PER_READ,
+            app.min_read_unit
+        ),
+    );
+}
 
 pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
     let p = app.palette;
@@ -46,17 +89,36 @@ pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
         widgets::divider(ui, &p);
         ui.add_space(space::XS);
 
+        // Read settings share one row: how much is read per request, what
+        // happens to a range that never reads back, and the one option that
+        // rarely matters (bad-sector isolation granularity) behind a button.
         ui.horizontal(|ui| {
-            ui.label("读取块大小");
-            ui.add_space(space::SM);
+            ui.label("单次读取量");
+            ui.add_space(space::XS);
             egui::ComboBox::from_id_salt("block_size_combo")
                 .selected_text(format!("{} MiB", app.block_size_mib))
-                .width(120.0)
+                .width(96.0)
                 .show_ui(ui, |ui| {
                     for mib in BLOCK_SIZE_OPTIONS_MIB {
                         ui.selectable_value(&mut app.block_size_mib, mib, format!("{mib} MiB"));
                     }
                 });
+            ui.add_space(space::MD);
+            ui.label("读取错误策略");
+            ui.add_space(space::XS);
+            egui::ComboBox::from_id_salt("read_error_policy_combo")
+                .selected_text(app.read_error_policy.label_zh())
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    for policy in ReadErrorPolicy::ALL {
+                        ui.selectable_value(&mut app.read_error_policy, policy, policy.label_zh());
+                    }
+                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if widgets::secondary_button(ui, &p, "高级选项…", true).clicked() {
+                    app.advanced_modal_open = true;
+                }
+            });
         });
 
         ui.add_space(space::XS);
@@ -96,8 +158,6 @@ pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Path row: the path is shown with its middle compressed so the drive and the
-/// file name both stay visible; clicking the field switches to a real editor.
 /// Path row: the path is shown with its middle compressed so the drive and the
 /// file name both stay visible; clicking the field switches to a real editor.
 /// `enabled` is false when the HTML report is switched off — the row stays, it

@@ -13,7 +13,8 @@ use diskhash_core::error::FailureKind;
 use diskhash_core::hashing::Algorithm;
 use diskhash_core::report::{default_file_name, generate_and_write, ReportStatus};
 use diskhash_core::task::{
-    run_hash_task_with_confirmation, HashProgress, HashTaskConfig, TaskEvent, TaskResult, TaskState,
+    run_hash_task_with_confirmation, HashProgress, HashTaskConfig, ReadErrorPolicy, TaskEvent,
+    TaskResult, TaskState, DEFAULT_MIN_READ_UNIT, MAX_MIN_READ_UNIT,
 };
 use diskhash_core::util::{human_bytes, human_duration};
 use serde::Serialize;
@@ -73,6 +74,15 @@ const EXIT_DEVICE: i32 = 3;
 const EXIT_READ: i32 = 4;
 const EXIT_CANCELLED: i32 = 5;
 const EXIT_REPORT: i32 = 6;
+/// The whole target was processed, but at least one range was zero-filled.
+/// Distinct from 0 so a script never mistakes a synthetic digest for a clean
+/// one.
+const EXIT_ZERO_FILL: i32 = 7;
+
+/// Machine-readable schema of `hash --json`.
+const HASH_SCHEMA_VERSION: &str = "1.2";
+/// Machine-readable schema of `list --json` (unchanged in 1.2).
+const LIST_SCHEMA_VERSION: &str = "1.1";
 
 /// Ctrl+C turns into a task cancellation (exit code 5) instead of killing the
 /// process mid-read; the core still releases the device handle on the way out.
@@ -147,6 +157,14 @@ struct HashArgs {
     #[arg(long, value_name = "MIB", default_value_t = 8)]
     block_size_mib: u64,
 
+    /// 不可读范围的处理策略：zero-fill（默认，记录并以 0x00 填充后继续）或 strict（任务失败）
+    #[arg(long, value_name = "POLICY", default_value = "zero-fill")]
+    read_error_policy: String,
+
+    /// 坏块定位粒度（字节）。默认 32768（32 KiB），精细模式可用 4096；不得小于设备逻辑扇区大小
+    #[arg(long, value_name = "BYTES", default_value_t = DEFAULT_MIN_READ_UNIT)]
+    min_read_unit: u64,
+
     /// HTML 报告输出路径
     #[arg(long, value_name = "PATH", conflicts_with = "no_report")]
     report: Option<PathBuf>,
@@ -219,7 +237,7 @@ fn run_list(args: ListArgs) -> i32 {
 
     if args.json {
         let payload = DiskListJson {
-            schema_version: "1.1",
+            schema_version: LIST_SCHEMA_VERSION,
             disks: &disks,
         };
         match serde_json::to_string_pretty(&payload) {
@@ -343,6 +361,24 @@ fn run_hash(args: HashArgs) -> i32 {
     }
     let block_size = args.block_size_mib * 1024 * 1024;
 
+    let policy = match ReadErrorPolicy::parse(&args.read_error_policy) {
+        Some(policy) => policy,
+        None => {
+            errln!(
+                "参数错误：未知的 --read-error-policy「{}」（支持：strict、zero-fill）。",
+                args.read_error_policy
+            );
+            return EXIT_ARGUMENT;
+        }
+    };
+    if args.min_read_unit == 0 || args.min_read_unit > MAX_MIN_READ_UNIT {
+        errln!(
+            "参数错误：--min-read-unit 必须在 1–{} 字节之间。",
+            MAX_MIN_READ_UNIT
+        );
+        return EXIT_ARGUMENT;
+    }
+
     let report_target = if args.no_report {
         ReportTarget::None
     } else if let Some(path) = args.report.clone() {
@@ -367,6 +403,16 @@ fn run_hash(args: HashArgs) -> i32 {
             .join(", ")
     );
     errln!("读取块大小：{} MiB", args.block_size_mib);
+    errln!(
+        "读取错误策略：{} · 坏块定位粒度：{} 字节",
+        policy.label_zh(),
+        args.min_read_unit
+    );
+    if policy == ReadErrorPolicy::ZeroFillAndContinue {
+        errln!(
+            "提示：不可读范围将以 0x00 填充后参与摘要，所得摘要对应合成数据流；完成时退出码为 7。"
+        );
+    }
     errln!("报告：{}", report_target.describe());
     if let Some(path) = report_target.explicit_path() {
         if path.exists() {
@@ -403,7 +449,14 @@ fn run_hash(args: HashArgs) -> i32 {
     interrupt::CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     interrupt::install();
 
-    let config = task_config(device, &snapshot, algorithms.clone(), block_size);
+    let config = task_config(
+        device,
+        &snapshot,
+        algorithms.clone(),
+        block_size,
+        policy,
+        args.min_read_unit,
+    );
     let opener = WindowsDeviceOpener;
     let show_progress = !args.quiet && crate::support::stderr_is_terminal();
     let mut last_print = Instant::now();
@@ -455,7 +508,7 @@ fn run_hash(args: HashArgs) -> i32 {
                 }
                 let now = Instant::now();
                 if now.duration_since(last_print) >= Duration::from_millis(200)
-                    || progress.bytes_read >= progress.total_bytes
+                    || progress.bytes_processed >= progress.total_bytes
                 {
                     let line = progress_line(&progress);
                     let width = line.chars().count();
@@ -476,6 +529,19 @@ fn run_hash(args: HashArgs) -> i32 {
                 } else {
                     short_reads += 1;
                 }
+            }
+            TaskEvent::UnreadableRange(range) => {
+                if show_progress && last_line_len > 0 {
+                    errln!();
+                    last_line_len = 0;
+                }
+                errln!(
+                    "不可读范围：偏移 {} 字节，长度 {} 字节，Win32 错误 {}，已以 0x{:02X} 填充。",
+                    range.offset,
+                    range.length,
+                    range.win32_code,
+                    range.fill_byte
+                );
             }
             TaskEvent::State(_) | TaskEvent::DeviceOpened(_) => {}
         },
@@ -513,7 +579,7 @@ fn run_hash(args: HashArgs) -> i32 {
     let code = compute_exit_code(&result, &report_status);
     if args.json {
         let summary = HashSummaryJson {
-            schema_version: "1.1",
+            schema_version: HASH_SCHEMA_VERSION,
             exit_code: code,
             result: &result,
             report: &report_status,
@@ -579,6 +645,8 @@ fn task_config(
     snapshot: &DeviceSnapshot,
     algorithms: Vec<Algorithm>,
     block_size: u64,
+    read_error_policy: ReadErrorPolicy,
+    min_read_unit: u64,
 ) -> HashTaskConfig {
     // An enumeration failure still yields a snapshot with the requested
     // device number/path, but no reliable identifier. Core therefore
@@ -590,6 +658,8 @@ fn task_config(
         block_size,
         expected_snapshot: Some(snapshot.clone()),
         partition: None,
+        read_error_policy,
+        min_read_unit,
     }
 }
 
@@ -641,6 +711,7 @@ fn parse_algorithms(values: &[String]) -> Result<Vec<Algorithm>, String> {
 fn compute_exit_code(result: &TaskResult, report: &ReportStatus) -> i32 {
     let base = match result.state {
         TaskState::Completed => EXIT_OK,
+        TaskState::CompletedWithZeroFill => EXIT_ZERO_FILL,
         TaskState::Cancelled => EXIT_CANCELLED,
         TaskState::Failed => match result.failure.as_ref().map(|failure| failure.kind) {
             Some(
@@ -668,6 +739,10 @@ fn compute_exit_code(result: &TaskResult, report: &ReportStatus) -> i32 {
     };
     if base == EXIT_OK && matches!(report, ReportStatus::Failed { .. }) {
         EXIT_REPORT
+    } else if base == EXIT_ZERO_FILL && matches!(report, ReportStatus::Failed { .. }) {
+        // The zero-fill outcome must stay recognisable even when the report
+        // also failed, so it is never downgraded to the plain report code.
+        EXIT_ZERO_FILL
     } else {
         base
     }
@@ -682,12 +757,18 @@ fn progress_line(progress: &HashProgress) -> String {
         )),
         _ => "计算中".to_string(),
     };
+    let filled = if progress.bytes_zero_filled > 0 {
+        format!("  零填充 {}", human_bytes(progress.bytes_zero_filled))
+    } else {
+        String::new()
+    };
     format!(
-        "{}  {:.2}%  {} / {}  速度 {}/s  平均 {}/s  ETA {}  已运行 {}",
+        "{}  {:.2}%  {} / {}{}  速度 {}/s  平均 {}/s  ETA {}  已运行 {}",
         progress.state.label_zh(),
         progress.percent * 100.0,
-        human_bytes(progress.bytes_read),
+        human_bytes(progress.bytes_processed),
         human_bytes(progress.total_bytes),
+        filled,
         instant,
         average,
         eta,
@@ -744,16 +825,50 @@ fn print_human_result(result: &TaskResult, report: &ReportStatus) {
         ),
     }
     outln!(
-        "实际读取：{} 字节（{:.4}%）",
+        "设备实读：{} 字节（{:.4}%）",
         result.bytes_read,
+        result.device_percent() * 100.0
+    );
+    outln!("零填充：{} 字节", result.bytes_zero_filled);
+    outln!(
+        "参与摘要：{} 字节（{:.4}%）",
+        result.bytes_processed(),
         result.percent() * 100.0
     );
+    outln!("读取错误策略：{}", result.read_error_policy.label_zh());
+    outln!("最小恢复粒度：{} 字节", result.min_read_unit);
     outln!("读取块大小：{} 字节", result.block_size);
     outln!("读取调用：{} 次", result.read_calls);
-    outln!("读取错误：{} 条", result.read_errors.len());
+    outln!(
+        "读取错误：{} 条{}",
+        result.read_errors.len(),
+        if result.read_errors_omitted > 0 {
+            format!("（另有 {} 条超出上限未保留）", result.read_errors_omitted)
+        } else {
+            String::new()
+        }
+    );
     outln!("任务耗时：{}", human_duration(result.duration()));
 
+    for range in &result.unreadable_ranges {
+        outln!(
+            "不可读范围：偏移 {} 字节，长度 {} 字节，Win32 错误 {}，重试 {}，拆分深度 {}，填充 0x{:02X}",
+            range.offset,
+            range.length,
+            range.win32_code,
+            range.retry_count,
+            range.split_depth,
+            range.fill_byte
+        );
+    }
+
     if result.has_complete_hashes() {
+        if result.has_zero_fill() {
+            outln!("摘要类型：零填充数据流摘要（设备可读字节 + 不可读范围的 0x00 填充）");
+            outln!("注意：该摘要不代表源介质不可读区域的真实内容。");
+        } else {
+            outln!("摘要类型：原始数据流摘要");
+        }
         for hash in &result.hashes {
             outln!("{}：{}", hash.algorithm.canonical_name(), hash.digest_hex);
         }
@@ -823,12 +938,37 @@ mod tests {
     fn enumeration_failure_snapshot_is_still_checked() {
         let device = DeviceId::new(7);
         let snapshot = DeviceSnapshot::unknown(&device);
-        let config = task_config(device, &snapshot, vec![Algorithm::Sha256], 8 * 1024 * 1024);
+        let config = task_config(
+            device,
+            &snapshot,
+            vec![Algorithm::Sha256],
+            8 * 1024 * 1024,
+            ReadErrorPolicy::Strict,
+            DEFAULT_MIN_READ_UNIT,
+        );
         assert!(
             config.expected_snapshot.is_some(),
             "an empty snapshot must still enter Core identity comparison"
         );
         assert_eq!(config.expected_snapshot.unwrap().serial, None);
+        assert_eq!(config.read_error_policy, ReadErrorPolicy::Strict);
+        assert_eq!(config.min_read_unit, DEFAULT_MIN_READ_UNIT);
+    }
+
+    #[test]
+    fn policy_argument_accepts_the_documented_spellings() {
+        assert_eq!(
+            ReadErrorPolicy::parse("strict"),
+            Some(ReadErrorPolicy::Strict)
+        );
+        for value in ["zero-fill", "zero_fill", "zerofill", "ZeroFill"] {
+            assert_eq!(
+                ReadErrorPolicy::parse(value),
+                Some(ReadErrorPolicy::ZeroFillAndContinue),
+                "{value}"
+            );
+        }
+        assert_eq!(ReadErrorPolicy::parse("nonsense"), None);
     }
 
     #[test]

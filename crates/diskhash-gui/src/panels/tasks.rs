@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use diskhash_core::task::TaskState;
+use diskhash_core::task::{ReadErrorPolicy, TaskState};
 use diskhash_core::util::{human_bytes, human_duration};
 use eframe::egui::{self, Margin, RichText, Stroke};
 
@@ -133,14 +133,23 @@ fn task_card(
                 ui,
                 RichText::new(report_text(task)).small().color(p.ink_muted),
             );
+            if task.config.read_error_policy == ReadErrorPolicy::ZeroFillAndContinue {
+                value_line(
+                    ui,
+                    RichText::new("策略：零填充容错").small().color(p.ink_muted),
+                );
+            }
             value_line(ui, RichText::new(status).small().color(fg).strong());
+            if let Some(text) = zero_fill_text(task, active, running) {
+                value_line(ui, RichText::new(text).small().color(p.ink_muted));
+            }
 
             ui.add_space(space::SM);
             let width = ui.available_width();
 
             // A finished card offers its outcome: the report folder when an
             // HTML report was written, the digests otherwise.
-            if !active && task.outcome == Some(TaskState::Completed) {
+            if !active && task.outcome.is_some_and(TaskState::is_completed) {
                 let label = if task.existing_report().is_some() {
                     "打开报告所在文件夹"
                 } else {
@@ -210,7 +219,7 @@ fn task_card(
                 {
                     actions.dequeue = Some(task.id);
                 }
-            } else if task.outcome == Some(TaskState::Completed) {
+            } else if task.outcome.is_some_and(TaskState::is_completed) {
                 // A finished card is not waiting for anything: its main action
                 // is a quiet "run it again", styled like the other card
                 // actions instead of the accent button.
@@ -370,8 +379,37 @@ fn status_of(
     match task.outcome {
         None => ("未计算".to_string(), Tone::Neutral),
         Some(TaskState::Completed) => ("已完成".to_string(), Tone::Ok),
+        Some(TaskState::CompletedWithZeroFill) => ("完成（含零填充）".to_string(), Tone::Warn),
         Some(TaskState::Failed) => ("失败".to_string(), Tone::Bad),
         Some(TaskState::Cancelled) => ("已停止".to_string(), Tone::Warn),
         Some(state) => (state.label_zh().to_string(), Tone::Neutral),
     }
+}
+
+/// Zero-fill counters of a card: live while running, frozen afterwards. Never
+/// shown when nothing was filled.
+fn zero_fill_text(task: &TaskItem, active: bool, running: Option<&RunningTask>) -> Option<String> {
+    let (filled, ranges) = if active {
+        let filled = running
+            .and_then(|task| task.progress.as_ref())
+            .map(|progress| progress.bytes_zero_filled)
+            .unwrap_or(0);
+        (
+            filled,
+            running
+                .map(|task| task.unreadable_ranges.len())
+                .unwrap_or(0),
+        )
+    } else {
+        let result = task.result.as_ref()?;
+        (result.bytes_zero_filled, result.unreadable_ranges.len())
+    };
+    if filled == 0 {
+        return None;
+    }
+    Some(format!(
+        "零填充 {} · 不可读区域 {}",
+        human_bytes(filled),
+        ranges
+    ))
 }

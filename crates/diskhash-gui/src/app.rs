@@ -17,7 +17,8 @@ use diskhash_core::error::FailureKind;
 use diskhash_core::hashing::Algorithm;
 use diskhash_core::report::{ReportOptions, ReportStatus};
 use diskhash_core::task::{
-    HashProgress, HashTaskConfig, ReadErrorRecord, TaskEvent, TaskResult, TaskState,
+    HashProgress, HashTaskConfig, ReadErrorPolicy, ReadErrorRecord, TaskEvent, TaskResult,
+    TaskState, UnreadableRange,
 };
 use eframe::egui;
 
@@ -60,6 +61,8 @@ pub(crate) struct RunningTask {
     #[allow(dead_code)]
     pub(crate) report_path: Option<PathBuf>,
     pub(crate) read_errors: Vec<ContractReadError>,
+    /// Ranges finally given up on during this run.
+    pub(crate) unreadable_ranges: Vec<UnreadableRange>,
     pub(crate) device_number: u32,
 }
 
@@ -73,6 +76,7 @@ impl RunningTask {
                 self.progress = Some(progress);
             }
             ContractEvent::ReadError(error) => self.read_errors.push(error),
+            ContractEvent::UnreadableRange(range) => self.unreadable_ranges.push(range),
         }
     }
 }
@@ -190,6 +194,12 @@ pub(crate) struct DiskHashApp {
 
     pub(crate) algorithms: [bool; 7],
     pub(crate) block_size_mib: u64,
+    /// How a range that stays unreadable is treated by the *next* task.
+    pub(crate) read_error_policy: ReadErrorPolicy,
+    /// Smallest range the recovery chain will still attempt to read.
+    pub(crate) min_read_unit: u64,
+    /// Whether the read-recovery dialog is open.
+    pub(crate) advanced_modal_open: bool,
     pub(crate) report_enabled: bool,
     pub(crate) report_path: String,
     /// The report path is shown compressed until the user clicks it.
@@ -262,6 +272,9 @@ impl DiskHashApp {
             selected_partition: None,
             algorithms,
             block_size_mib: diskhash_core::task::DEFAULT_BLOCK_SIZE_MIB,
+            read_error_policy: ReadErrorPolicy::ZeroFillAndContinue,
+            min_read_unit: diskhash_core::task::DEFAULT_MIN_READ_UNIT,
+            advanced_modal_open: false,
             report_enabled: true,
             report_path: support::default_report_path().display().to_string(),
             report_path_editing: false,
@@ -558,6 +571,8 @@ impl DiskHashApp {
             block_size: self.block_size_mib * 1024 * 1024,
             expected_snapshot: Some(snapshot.clone()),
             partition,
+            read_error_policy: self.read_error_policy,
+            min_read_unit: self.min_read_unit,
         };
         self.notice = None;
         self.next_task_id += 1;
@@ -722,6 +737,7 @@ impl DiskHashApp {
                 snapshot: task.snapshot.clone(),
                 report_path,
                 read_errors: Vec::new(),
+                unreadable_ranges: Vec::new(),
                 device_number: task.config.device.number,
             },
         );
@@ -809,7 +825,7 @@ impl DiskHashApp {
         self.batch.is_none()
             && self.running.is_empty()
             && self.tasks.iter().any(|task| {
-                task.outcome != Some(ContractState::Completed)
+                !task.outcome.is_some_and(ContractState::is_completed)
                     && !self.running.contains_key(&task.id)
             })
     }
@@ -826,7 +842,7 @@ impl DiskHashApp {
         let waiting: VecDeque<u64> = self
             .tasks
             .iter()
-            .filter(|task| task.outcome != Some(ContractState::Completed))
+            .filter(|task| !task.outcome.is_some_and(ContractState::is_completed))
             .map(|task| task.id)
             .collect();
         if waiting.is_empty() {
@@ -1337,6 +1353,9 @@ impl eframe::App for DiskHashApp {
 
         if self.pending_identity_confirmation().is_some() {
             dialogs::identity_confirmation(self, ctx);
+        }
+        if self.advanced_modal_open {
+            dialogs::advanced_settings(self, ctx);
         }
         if self.result_modal_open {
             dialogs::result_modal(self, ctx);

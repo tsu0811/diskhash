@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use crate::device::{DeviceSnapshot, IdentityCheckResult, PartitionInfo};
 use crate::error::{FailureInfo, ReportError};
 use crate::hashing::HashResult;
-use crate::task::{ReadErrorRecord, TaskResult, TaskState};
+use crate::task::{ReadErrorPolicy, ReadErrorRecord, TaskResult, TaskState, UnreadableRange};
 use crate::util::now_utc;
 
 pub use html::render_html;
 
 /// Version of the report data schema (stable, independent from the app version).
-pub const REPORT_SCHEMA_VERSION: &str = "1.1";
+pub const REPORT_SCHEMA_VERSION: &str = "1.2";
 
 /// Metadata supplied by the application layer.
 #[derive(Debug, Clone)]
@@ -96,12 +96,39 @@ pub struct EnvironmentSnapshot {
 pub struct ReadSummary {
     pub start_offset: u64,
     pub target_bytes: u64,
+    /// Bytes actually returned by the device.
     pub bytes_read: u64,
+    /// Bytes replaced by zero fill.
+    #[serde(default)]
+    pub bytes_zero_filled: u64,
+    /// `bytes_read + bytes_zero_filled`: what was fed to the hashers.
+    #[serde(default)]
+    pub bytes_processed: u64,
     pub block_size: u64,
     pub read_calls: u64,
     pub duration_ms: u64,
     pub read_duration_ms: u64,
     pub average_bytes_per_second: f64,
+}
+
+/// Which byte stream the digests were computed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DigestStream {
+    /// Every byte came from the device.
+    #[default]
+    DeviceBytes,
+    /// Device bytes with the unreadable ranges replaced by `0x00`.
+    DeviceBytesWithZeroFill,
+}
+
+impl DigestStream {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            DigestStream::DeviceBytes => "设备原始字节流",
+            DigestStream::DeviceBytesWithZeroFill => "设备原始字节流（不可读范围以 0x00 填充）",
+        }
+    }
 }
 
 /// The complete report document (rendered to HTML for delivery).
@@ -124,8 +151,23 @@ pub struct HtmlReport {
     pub target_type: String,
     pub partition: Option<PartitionInfo>,
     pub read: ReadSummary,
+    /// Policy in force for this run.
+    #[serde(default)]
+    pub read_error_policy: ReadErrorPolicy,
+    /// Effective smallest read granularity (already raised to the sector size).
+    #[serde(default)]
+    pub min_read_unit: u64,
+    /// Which byte stream the digests cover.
+    #[serde(default)]
+    pub digest_stream: DigestStream,
     pub hashes: Vec<HashResult>,
     pub read_errors: Vec<ReadErrorRecord>,
+    /// Detailed per-attempt records dropped by the bounded log.
+    #[serde(default)]
+    pub read_errors_omitted: u64,
+    /// Final unreadable ranges; never truncated.
+    #[serde(default)]
+    pub unreadable_ranges: Vec<UnreadableRange>,
     pub failure: Option<FailureInfo>,
     pub environment: EnvironmentSnapshot,
     pub limitations: Vec<String>,
@@ -179,11 +221,20 @@ pub fn build_report(result: &TaskResult, options: &ReportOptions) -> HtmlReport 
             start_offset: result.target.start_offset,
             target_bytes: result.target.length.max(result.total_bytes),
             bytes_read: result.bytes_read,
+            bytes_zero_filled: result.bytes_zero_filled,
+            bytes_processed: result.bytes_processed(),
             block_size: result.block_size,
             read_calls: result.read_calls,
             duration_ms: duration.as_millis().min(u64::MAX as u128) as u64,
             read_duration_ms,
             average_bytes_per_second: average,
+        },
+        read_error_policy: result.read_error_policy,
+        min_read_unit: result.min_read_unit,
+        digest_stream: if result.has_zero_fill() {
+            DigestStream::DeviceBytesWithZeroFill
+        } else {
+            DigestStream::DeviceBytes
         },
         // Never expose partial digests: a failed / cancelled task has no hashes.
         hashes: if result.has_complete_hashes() {
@@ -192,6 +243,8 @@ pub fn build_report(result: &TaskResult, options: &ReportOptions) -> HtmlReport 
             Vec::new()
         },
         read_errors: result.read_errors.clone(),
+        read_errors_omitted: result.read_errors_omitted,
+        unreadable_ranges: result.unreadable_ranges.clone(),
         failure: result.failure.clone(),
         environment,
         limitations: limitation_texts(result),
@@ -265,7 +318,7 @@ fn limitation_texts(result: &TaskResult) -> Vec<String> {
         None => "本报告针对 Windows 以只读方式打开的物理磁盘设备；读取范围为设备报告的完整容量，从偏移 0 开始。"
             .to_string(),
     };
-    vec![
+    let mut items = vec![
         target,
         "报告反映的是读取过程中设备接口实际返回的字节序列，并不保证是某一时刻的原子快照。只读句柄不会阻止其他程序或内核组件在计算期间修改设备内容。"
             .to_string(),
@@ -275,15 +328,41 @@ fn limitation_texts(result: &TaskResult) -> Vec<String> {
             .to_string(),
         "SHA-2 算法族（SHA-256/384/512）对应 NIST FIPS 180-4；SHA-3 算法族对应 NIST FIPS 202。SM3 为 GB/T 32905-2016 中国国密标准算法，不属于 NIST FIPS-approved 算法。本程序本身未经过 FIPS 140 验证。"
             .to_string(),
-        "仅当实际读取字节数严格等于目标范围长度时，才会生成并展示完整目标摘要。失败或取消的任务不产生完整摘要，任何中间状态都不能作为目标范围哈希使用。"
-            .to_string(),
+    ];
+    if result.has_zero_fill() {
+        items.push(format!(
+            "本任务在{}下完成：共 {} 个不可读范围、{} 字节无法从设备读取，这些范围按 0x00 填充后参与摘要计算。因此摘要覆盖的是「设备可读字节 + 不可读范围的零填充」，与原始介质内容不同，不能等同于该目标范围在完好介质上的哈希。",
+            result.read_error_policy.label_zh(),
+            result.unreadable_ranges.len(),
+            result.bytes_zero_filled
+        ));
+        items.push(
+            "零填充只针对已确认的介质读取错误（Win32 错误 23/27/30）；设备断开、句柄被拒绝、未知错误码与用户取消都不会被零填充，而是直接终止任务。"
+                .to_string(),
+        );
+        items.push(
+            "如需与完好介质的哈希比对，请先修复或更换介质后重新计算；本报告的摘要仅用于识别「同一份含坏块的读取结果」，不可用于证明介质内容未被替换。"
+                .to_string(),
+        );
+    } else {
+        items.push(
+            "仅当设备实际读取字节数严格等于目标范围长度时，才会生成并展示完整目标摘要。失败或取消的任务不产生完整摘要，任何中间状态都不能作为目标范围哈希使用。"
+                .to_string(),
+        );
+    }
+    items.push(
         "本报告是当前读取结果的离线记录，不构成取证证据链、认证声明或法律结论；如需证据保全，请另行遵循组织的取证流程。"
             .to_string(),
+    );
+    items.push(
         "设备编号（\\\\.\\PhysicalDriveN）不是稳定身份，可能因重启、热插拔或枚举顺序变化而改变；请结合型号、序列号与容量核对设备。"
             .to_string(),
+    );
+    items.push(
         "不同工具、驱动或操作系统版本对同一设备的可读范围可能存在差异；如需交叉验证，请使用独立的只读工具对同一设备计算并比对摘要。"
             .to_string(),
-    ]
+    );
+    items
 }
 
 #[cfg(test)]
@@ -291,10 +370,12 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
-    use crate::device::mock::{pattern, MockOpener};
+    use crate::device::mock::{pattern, MockBehavior, MockOpener};
     use crate::device::{DeviceId, PartitionInfo};
     use crate::hashing::Algorithm;
-    use crate::task::{run_hash_task, run_hash_task_with_confirmation, HashTaskConfig};
+    use crate::task::{
+        run_hash_task, run_hash_task_with_confirmation, HashTaskConfig, ReadErrorPolicy,
+    };
 
     fn run(opener: &MockOpener, algorithms: Vec<Algorithm>, block_size: u64) -> TaskResult {
         let mut config = HashTaskConfig::new(DeviceId::new(9), algorithms, block_size);
@@ -319,6 +400,25 @@ mod tests {
 
     fn options() -> ReportOptions {
         ReportOptions::new("1.1.0-test", "2026-12-03T00:00:00Z")
+    }
+
+    fn zero_filled_result() -> TaskResult {
+        let data = pattern(4 * 1024 * 1024, 1234);
+        let opener = MockOpener::new(data, 512).with_behavior(MockBehavior {
+            bad_ranges: vec![(2 * 1024 * 1024, 32 * 1024, 23)],
+            ..Default::default()
+        });
+        let mut config = HashTaskConfig::new(
+            DeviceId::new(9),
+            vec![Algorithm::Sha256, Algorithm::Sm3],
+            1024 * 1024,
+        )
+        .with_policy(ReadErrorPolicy::ZeroFillAndContinue);
+        config.expected_snapshot = Some(opener.snapshot());
+        let cancel = AtomicBool::new(false);
+        let result = run_hash_task(&config, &opener, &cancel, &mut |_| {});
+        assert_eq!(result.state, TaskState::CompletedWithZeroFill);
+        result
     }
 
     #[test]
@@ -484,12 +584,97 @@ mod tests {
         assert_eq!(report.target_type, "分区");
         assert_eq!(report.read.start_offset, 20_000);
         assert_eq!(report.read.target_bytes, 100_000);
-        assert_eq!(report.schema_version, "1.1");
+        assert_eq!(report.schema_version, "1.2");
         let html = render_html(&report);
         assert!(html.contains("分区表类型"));
         assert!(html.contains("GPT"));
         assert!(html.contains("20000"));
         assert!(html.contains("100000"));
         assert!(html.contains("BitLocker"));
+    }
+
+    #[test]
+    fn zero_fill_report_states_the_digest_semantics() {
+        let result = zero_filled_result();
+        let report = build_report(&result, &options());
+        let html = render_html(&report);
+
+        assert_eq!(report.schema_version, "1.2");
+        assert_eq!(report.digest_stream, DigestStream::DeviceBytesWithZeroFill);
+        assert_eq!(
+            report.read_error_policy,
+            ReadErrorPolicy::ZeroFillAndContinue
+        );
+        assert_eq!(report.read.bytes_zero_filled, 32 * 1024);
+        assert_eq!(report.read.bytes_processed, report.read.target_bytes);
+        assert_eq!(report.unreadable_ranges.len(), 1);
+        assert_eq!(report.unreadable_ranges[0].offset, 2 * 1024 * 1024);
+        assert_eq!(report.unreadable_ranges[0].length, 32 * 1024);
+
+        // The semantics must be visible in the digest area, not only in the
+        // closing limitations.
+        assert!(html.contains("完成（含零填充）"));
+        assert!(html.contains("不可读范围（零填充）"));
+        assert!(html.contains("零填充容错模式"));
+        assert!(html.contains("设备实际返回的字节 + 不可读范围以 0x00 填充"));
+        for hash in &result.hashes {
+            assert!(html.contains(&hash.digest_hex));
+        }
+        assert!(html.contains("id=\"hash-0\""));
+
+        let lower = html.to_ascii_lowercase();
+        assert!(!lower.contains("http://"));
+        assert!(!lower.contains("https://"));
+        assert!(!lower.contains("<script src"));
+        assert!(!lower.contains("<link "));
+        assert!(!lower.contains("<img "));
+    }
+
+    #[test]
+    fn strict_report_never_mentions_zero_fill_semantics() {
+        let report = build_report(&completed_result(), &options());
+        let html = render_html(&report);
+
+        assert_eq!(report.digest_stream, DigestStream::DeviceBytes);
+        assert!(report.unreadable_ranges.is_empty());
+        assert!(html.contains("设备实际返回的全部字节，未做任何填充或替换"));
+        assert!(!html.contains("不可读范围（零填充）"));
+        assert!(!html.contains("0x00 填充"));
+    }
+
+    #[test]
+    fn v1_1_report_json_still_deserializes() {
+        let report = build_report(&completed_result(), &options());
+        let mut value = serde_json::to_value(&report).unwrap();
+        let object = value.as_object_mut().unwrap();
+        for key in [
+            "read_error_policy",
+            "min_read_unit",
+            "digest_stream",
+            "read_errors_omitted",
+            "unreadable_ranges",
+        ] {
+            object.remove(key);
+        }
+        object["read"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bytes_zero_filled")
+            .unwrap();
+        object["read"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bytes_processed")
+            .unwrap();
+
+        let parsed: HtmlReport = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.schema_version, "1.2");
+        assert_eq!(parsed.digest_stream, DigestStream::DeviceBytes);
+        assert_eq!(parsed.read_error_policy, ReadErrorPolicy::Strict);
+        assert_eq!(parsed.min_read_unit, 0);
+        assert_eq!(parsed.read.bytes_zero_filled, 0);
+        assert_eq!(parsed.read.bytes_processed, 0);
+        assert!(parsed.unreadable_ranges.is_empty());
+        assert_eq!(parsed.hashes.len(), 2);
     }
 }

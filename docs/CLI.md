@@ -1,4 +1,4 @@
-# DiskHash 1.1 CLI 说明
+# DiskHash 1.2 CLI 说明
 
 同一份 `diskhash.exe`：
 
@@ -11,6 +11,7 @@ release 采用 Windows GUI 子系统（无自带控制台）。带参数运行�
 ```text
 diskhash.exe list [--json]
 diskhash.exe hash --disk <DISK> --algorithms <LIST> [--block-size-mib <MIB>]
+                  [--read-error-policy <POLICY>] [--min-read-unit <BYTES>]
                   [--report <PATH> | --no-report] [--json] [--yes]
                   [--allow-indeterminate] [--quiet]
 ```
@@ -52,7 +53,9 @@ diskhash.exe hash --disk <DISK> --algorithms <LIST> [--block-size-mib <MIB>]
 | --- | --- |
 | `--disk <DISK>` | 必填。磁盘编号（如 `2`）或完整设备路径（如 `\\.\PhysicalDrive2`）。 |
 | `--algorithms <LIST>` | 必填。逗号分隔：`sha256`、`sha384`、`sha512`、`sha3-256`、`sha3-384`、`sha3-512`、`sm3`；重复项去重。 |
-| `--block-size-mib <MIB>` | 读取块大小，1–64 MiB，默认 8。实际 I/O 按逻辑扇区对齐，但哈希输入严格等于目标字节，不补零、不重复。 |
+| `--block-size-mib <MIB>` | 单次读取量（GUI 术语，CLI 参数名保持 `--block-size-mib`），1–64 MiB，默认 8。实际 I/O 按逻辑扇区对齐，但哈希输入严格等于目标字节，不补零、不重复。 |
+| `--read-error-policy <POLICY>` | 不可读范围的处理策略：`zero-fill`（**默认**，记录不可读范围，向所有哈希器输入等长 `0x00` 后继续）或 `strict`（恢复链用尽后任务失败）。 |
+| `--min-read-unit <BYTES>` | 坏块定位粒度，默认 32768（32 KiB），精细模式可用 4096。实际粒度不会小于设备逻辑扇区大小；允许范围 1–67108864。 |
 | `--report <PATH>` | 生成 HTML 报告到指定路径。未指定且未指定 `--no-report` 时，在当前目录生成 `DiskHash-<任务ID>.html`。 |
 | `--no-report` | 明确不生成报告，与 `--report` 互斥。 |
 | `--json` | stdout 只输出机器可读摘要；报告仍按 `--report`/默认规则生成。 |
@@ -60,7 +63,7 @@ diskhash.exe hash --disk <DISK> --algorithms <LIST> [--block-size-mib <MIB>]
 | `--allow-indeterminate` | 仅在非交互模式下生效：当身份判定为 `Indeterminate` 时允许继续；仍需同时给出 `--yes`。交互模式下始终显示专用确认提示，本标志不会代替该提示。 |
 | `--quiet` | 关闭进度行，保留错误和最终结果。 |
 
-**目标范围**：CLI 本轮只支持整盘，`HashTaskConfig.partition=None`；GUI 支持整盘或单个已识别分区。
+**目标范围**：CLI 本轮只支持整盘，`HashTaskConfig.partition=None`；GUI 支持整盘或单个已识别分区。该取舍记录于 `../../../doc/dev_notes_v1.1.md` 的 Q10。
 
 ### 设备身份三态
 
@@ -78,11 +81,11 @@ CLI 与 GUI 共用 Core 的同一套判定：
 - **stderr**：设备横幅、算法、报告路径、警告（系统盘/未提权）、进度行（仅 stderr 为终端且未 `--quiet`）、读取错误事件、报告写入状态。
 - 进度只使用 `\r` 覆盖同一行；重定向 stdout 不会混入控制字符。
 
-### JSON 摘要（schema 1.1）
+### JSON 摘要（schema 1.2）
 
 ```json
 {
-  "schema_version": "1.1",
+  "schema_version": "1.2",
   "exit_code": 0,
   "task_id": "DH-20261205-065413-a21d9241",
   "state": "completed",
@@ -96,10 +99,15 @@ CLI 与 GUI 共用 Core 的同一套判定：
     }
   ],
   "bytes_read": 67108864,
+  "bytes_zero_filled": 0,
   "total_bytes": 67108864,
   "block_size": 1048576,
   "read_calls": 64,
   "read_errors": [],
+  "read_errors_omitted": 0,
+  "unreadable_ranges": [],
+  "read_error_policy": "strict",
+  "min_read_unit": 32768,
   "failure": null,
   "started_at": "2026-12-05T06:54:13Z",
   "finished_at": "2026-12-05T06:54:13Z",
@@ -119,21 +127,40 @@ CLI 与 GUI 共用 Core 的同一套判定：
 
 | 字段 | 说明 |
 | --- | --- |
-| `schema_version` | 固定为 `1.1`。 |
+| `schema_version` | 固定为 `1.2`。 |
 | `identity` | 设备身份复核的 `verdict`（`match`/`mismatch`/`indeterminate`）、`reasons` 与 `reliable_fields`；即使枚举失败也会给出三态判定，不会为 `null`。 |
 | `target` | 本次实际目标范围：整盘 `start_offset=0`；分区来自 `PartitionInfo`。 |
 | `partition` | 分区任务的分区元数据；整盘为 `null`。 |
 | `read_duration_ms` | 读取/哈希 pass 的耗时，不含报告写出；报告的平均吞吐以此计算。 |
-| `read_errors` | 每次重试/短读/拆分记录，含 `offset`、`requested_bytes`、`actual_bytes`、`win32_code`、`message`、`retries`、`fatal`、`error_class`、`split`。 |
+| `bytes_read` | 设备实际返回的字节数。 |
+| `bytes_zero_filled` | 以 `0x00` 填充参与摘要的字节数；严格模式下恒为 0。 |
+| `read_error_policy` | 本次运行生效的策略：`strict` 或 `zero_fill_continue`。 |
+| `min_read_unit` | 本次运行生效的坏块定位粒度（已按逻辑扇区大小抬升）。 |
+| `read_errors` | 每次重试/短读/拆分记录，含 `offset`、`requested_bytes`、`actual_bytes`、`win32_code`、`message`、`retries`、`fatal`、`error_class`、`split`、`action`。 |
+| `read_errors_omitted` | 超出明细上限（4096 条）而未保留的记录数；`unreadable_ranges` 永不截断。 |
+| `unreadable_ranges` | 最终不可读范围：`offset`、`length`、`win32_code`、`retry_count`、`split_depth`、`fill_byte`；相邻且错误码相同的范围会合并。 |
 | `report` | `status=not_requested`、`written`（附 `path`）或 `failed`（附 `path`、`error`）。 |
 
-`state` 取值：`pending`、`opening`、`reading`、`finalizing`、`cancelling`、`completed`、`failed`、`cancelled`。
+`state` 取值：`pending`、`opening`、`reading`、`finalizing`、`cancelling`、`completed`、`completed_with_zero_fill`、`failed`、`cancelled`。
 
-`error_class` 取值：`transient_io`、`disconnected`、`access_denied`、`timeout`、`driver`、`partial_read`、`other`。
+`error_class` 取值：`media_fault`、`transient_io`、`disconnected`、`access_denied`、`timeout`、`driver`、`partial_read`、`other`。
+
+`action` 取值：`retry`、`split`、`zero_fill`、`abort`，表示该次失败后恢复链做了什么。
 
 `split` 取值：`null` 或 `{ "depth", "region_start", "region_len" }`；`depth=0` 表示原块重试，`>0` 表示拆分深度。
 
 失败/取消时 `hashes` 为空，`failure` 给出 `kind`、`message`、`win32_code`（如有）。失败/取消的报告同样不展示摘要。
+
+### 读取恢复与零填充
+
+恢复链保持 v1.1.1 的顺序：读取失败 → 有限重试（每个范围 1 次初始读取 + 2 次重试）→ 按逻辑扇区对齐拆分 → 范围不大于 `min_read_unit` 时停止拆分。
+
+- **零填充容错模式（默认）**：仅当错误码属于介质读取错误白名单（Win32 `23`/`27`/`30`）时，记录不可读范围并向所有哈希器输入等长 `0x00`，然后继续处理后续范围。任务状态为 `completed_with_zero_fill`，退出码 7。
+- **严格模式**：恢复链用尽后任务失败，不生成完整摘要，与 v1.1.1 行为一致。
+
+以下情况**永远不会**被零填充：设备断开、句柄被拒绝、未知错误码、提前 EOF、用户取消。它们直接终止任务。
+
+零填充只发生在内存中，程序不会对源磁盘执行任何写入。零填充后的摘要对应「设备可读字节 + 不可读范围的 `0x00`」这一合成数据流，不等于完好介质上的哈希。
 
 ### 退出码
 
@@ -146,13 +173,14 @@ CLI 与 GUI 共用 Core 的同一套判定：
 | 4 | 读取失败、提前 EOF、设备断开 |
 | 5 | 用户取消（含 Ctrl+C） |
 | 6 | 哈希成功但报告生成失败 |
+| 7 | 完成但含零填充（目标范围已全部处理，至少一个范围被填充）；零填充模式下出现坏块时的正常退出码 |
 
-报告失败不会把哈希结果改成失败：`state` 仍为 `completed`，`report.status=failed`，退出码为 6。
+报告失败不会把哈希结果改成失败：`state` 仍为 `completed`，`report.status=failed`，退出码为 6。零填充完成即使报告同时失败也保持退出码 7，避免脚本把合成摘要误判为干净结果。
 
 ### 取消与重试
 
 - Windows 控制台安装 Ctrl+C 处理器；接收请求后不再开始新读取/新重试，等待当前不可立即中断的 `ReadFile` 安全返回，不把后续数据输入哈希器，不 finalize，释放句柄后以退出码 5 结束。
-- 可恢复读取错误最多重试 2 次；仍失败时可在逻辑扇区边界内拆分，拆分深度上限 8。无法恢复则任务失败且无完整摘要。
+- 可恢复读取错误最多重试 2 次；仍失败时在逻辑扇区边界内拆分，直到范围不大于 `--min-read-unit`（坏块定位粒度）。默认 8 MiB 读取块 + 32 KiB 最小粒度时，拆分深度为 8，与 v1.1.1 实际行为一致。
 - 短读按实际字节继续；返回 0 且未达目标长度是提前 EOF，不能当成功。
 
 ### 自动化示例

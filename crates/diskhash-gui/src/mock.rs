@@ -16,8 +16,8 @@ use diskhash_core::error::{FailureInfo, FailureKind};
 use diskhash_core::hashing::{HashCollection, HashResult};
 use diskhash_core::report::{ReportOptions, ReportStatus};
 use diskhash_core::task::{
-    HashProgress, HashTaskConfig, ReadErrorClass, ReadErrorRecord, SplitInfo, TargetRange,
-    TaskEvent, TaskResult, TaskState,
+    HashProgress, HashTaskConfig, ReadErrorAction, ReadErrorClass, ReadErrorPolicy,
+    ReadErrorRecord, SplitInfo, TargetRange, TaskEvent, TaskResult, TaskState, UnreadableRange,
 };
 use diskhash_core::util::generate_task_id;
 
@@ -36,6 +36,7 @@ pub enum Scene {
     Success,
     Retry,
     SplitFail,
+    ZeroFill,
     Cancel,
     CancelIdle,
     FailEof,
@@ -45,11 +46,12 @@ pub enum Scene {
     ReportFail,
 }
 
-pub const SCENE_NAMES: [&str; 11] = [
+pub const SCENE_NAMES: [&str; 12] = [
     "disks",
     "success",
     "retry",
     "split_fail",
+    "zero_fill",
     "cancel",
     "cancel_idle",
     "fail_eof",
@@ -66,6 +68,7 @@ impl Scene {
             Scene::Success => "success",
             Scene::Retry => "retry",
             Scene::SplitFail => "split_fail",
+            Scene::ZeroFill => "zero_fill",
             Scene::Cancel => "cancel",
             Scene::CancelIdle => "cancel_idle",
             Scene::FailEof => "fail_eof",
@@ -83,11 +86,12 @@ impl Scene {
             .map(|index| Scene::ALL[index])
     }
 
-    pub const ALL: [Scene; 11] = [
+    pub const ALL: [Scene; 12] = [
         Scene::Disks,
         Scene::Success,
         Scene::Retry,
         Scene::SplitFail,
+        Scene::ZeroFill,
         Scene::Cancel,
         Scene::CancelIdle,
         Scene::FailEof,
@@ -368,6 +372,11 @@ enum Action {
         retries: u32,
         depth: u32,
     },
+    /// The recovery chain gave up on a range and the policy filled it.
+    ZeroFill {
+        win32_code: u32,
+        depth: u32,
+    },
     Fatal {
         kind: FailureKind,
         win32_code: Option<u32>,
@@ -393,6 +402,22 @@ fn script(scene: Scene) -> Vec<(f64, Action)> {
                 Action::NonFatal {
                     retries: 2,
                     depth: 1,
+                },
+            ),
+        ],
+        Scene::ZeroFill => vec![
+            (
+                0.35,
+                Action::ZeroFill {
+                    win32_code: 23,
+                    depth: 8,
+                },
+            ),
+            (
+                0.70,
+                Action::ZeroFill {
+                    win32_code: 27,
+                    depth: 8,
                 },
             ),
         ],
@@ -433,7 +458,7 @@ fn script(scene: Scene) -> Vec<(f64, Action)> {
 
 fn real_duration(scene: Scene) -> f64 {
     match scene {
-        Scene::Retry | Scene::Cancel => 8.0,
+        Scene::Retry | Scene::Cancel | Scene::ZeroFill => 8.0,
         _ => 6.0,
     }
 }
@@ -457,6 +482,8 @@ struct Run {
     identity: Option<IdentityCheckResult>,
     total: u64,
     block_size: u64,
+    policy: ReadErrorPolicy,
+    min_read_unit: u64,
     sim_speed: f64,
     real_duration: f64,
     start: Instant,
@@ -464,7 +491,9 @@ struct Run {
     collection: HashCollection,
     hashed: usize,
     bytes_read: u64,
+    bytes_zero_filled: u64,
     read_errors: Vec<ReadErrorRecord>,
+    unreadable_ranges: Vec<UnreadableRange>,
 }
 
 impl Run {
@@ -476,8 +505,13 @@ impl Run {
         (self.start.elapsed().as_secs_f64() / self.real_duration).clamp(0.0, 1.0)
     }
 
+    fn processed(&self) -> u64 {
+        self.bytes_read.saturating_add(self.bytes_zero_filled)
+    }
+
     fn advance(&mut self, fraction: f64) {
-        self.bytes_read = (self.total as f64 * fraction) as u64;
+        let processed = (self.total as f64 * fraction) as u64;
+        self.bytes_read = processed.saturating_sub(self.bytes_zero_filled);
         let target = (self.data.len() as f64 * fraction) as usize;
         if target > self.hashed {
             self.collection.update(&self.data[self.hashed..target]);
@@ -496,7 +530,7 @@ impl Run {
         if self.total == 0 {
             0.0
         } else {
-            self.bytes_read as f64 / self.total as f64
+            self.processed() as f64 / self.total as f64
         }
     }
 
@@ -509,11 +543,13 @@ impl Run {
         } else {
             0.0
         };
-        let remaining = self.total.saturating_sub(self.bytes_read);
+        let remaining = self.total.saturating_sub(self.processed());
         let eta_seconds = (instant > 0.0).then_some(remaining as f64 / instant);
         HashProgress {
             state,
             bytes_read: self.bytes_read,
+            bytes_zero_filled: self.bytes_zero_filled,
+            bytes_processed: self.processed(),
             total_bytes: self.total,
             percent: fraction,
             instant_bytes_per_second: instant,
@@ -537,10 +573,10 @@ impl Run {
     }
 
     fn read_calls(&self) -> u64 {
-        if self.bytes_read == 0 {
+        if self.processed() == 0 {
             0
         } else {
-            (self.bytes_read / self.block_size.max(1)).max(1)
+            (self.processed() / self.block_size.max(1)).max(1)
         }
     }
 
@@ -560,10 +596,15 @@ impl Run {
             device: self.snapshot.clone(),
             hashes,
             bytes_read: self.bytes_read,
+            bytes_zero_filled: self.bytes_zero_filled,
             total_bytes: self.total,
             block_size: self.block_size,
             read_calls: self.read_calls(),
             read_errors: self.read_errors.clone(),
+            read_errors_omitted: 0,
+            unreadable_ranges: self.unreadable_ranges.clone(),
+            read_error_policy: self.policy,
+            min_read_unit: self.min_read_unit,
             failure,
             started_at,
             finished_at: Some(finished_at),
@@ -624,6 +665,8 @@ fn run(
         identity: identity.clone(),
         total: target.length.max(1),
         block_size: config.block_size.max(1),
+        policy: config.read_error_policy,
+        min_read_unit: config.min_read_unit,
         sim_speed: sim_speed_for(&snapshot),
         real_duration: real_duration(scene),
         start: Instant::now(),
@@ -631,7 +674,9 @@ fn run(
         collection: HashCollection::new(config.algorithms.iter().copied()),
         hashed: 0,
         bytes_read: 0,
+        bytes_zero_filled: 0,
         read_errors: Vec::new(),
+        unreadable_ranges: Vec::new(),
     };
 
     state.send(TaskEvent::State(TaskState::Opening));
@@ -695,8 +740,44 @@ fn run(
                         fatal: false,
                         error_class: ReadErrorClass::TransientIo,
                         split: None,
+                        action: ReadErrorAction::Retry,
                     };
                     state.push_error(record, ReadErrorClass::TransientIo, *depth);
+                }
+                Action::ZeroFill { win32_code, depth } => {
+                    let offset = state.processed();
+                    let length = state.min_read_unit.max(1);
+                    let record = ReadErrorRecord {
+                        offset,
+                        requested_bytes: length,
+                        actual_bytes: None,
+                        win32_code: Some(*win32_code),
+                        message: "介质读取错误：恢复链已用尽，按策略零填充".to_string(),
+                        retries: MAX_RETRIES_DISPLAY,
+                        fatal: false,
+                        error_class: ReadErrorClass::MediaFault,
+                        split: Some(SplitInfo {
+                            depth: *depth,
+                            region_start: offset,
+                            region_len: length,
+                        }),
+                        action: ReadErrorAction::ZeroFill,
+                    };
+                    state.push_error(record, ReadErrorClass::MediaFault, *depth);
+                    let range = UnreadableRange {
+                        offset,
+                        length,
+                        win32_code: *win32_code,
+                        retry_count: MAX_RETRIES_DISPLAY,
+                        split_depth: *depth,
+                        fill_byte: 0,
+                    };
+                    state.send(TaskEvent::UnreadableRange(range));
+                    state.unreadable_ranges.push(range);
+                    state.bytes_zero_filled = state
+                        .bytes_zero_filled
+                        .saturating_add(length)
+                        .min(state.total);
                 }
                 Action::Fatal {
                     kind,
@@ -719,6 +800,7 @@ fn run(
                             region_start: state.bytes_read,
                             region_len: state.block_size,
                         }),
+                        action: ReadErrorAction::Abort,
                     };
                     state.push_error(record, *class, *depth);
                     let mut info = FailureInfo::new(*kind, message.clone());
@@ -761,10 +843,15 @@ fn run(
     std::thread::sleep(Duration::from_millis(250));
     let collection = std::mem::replace(&mut state.collection, HashCollection::new([]));
     let hashes = collection.finalize();
-    state.send(TaskEvent::Progress(state.progress(TaskState::Completed)));
-    state.send(TaskEvent::State(TaskState::Completed));
+    let final_state = if state.bytes_zero_filled > 0 {
+        TaskState::CompletedWithZeroFill
+    } else {
+        TaskState::Completed
+    };
+    state.send(TaskEvent::Progress(state.progress(final_state)));
+    state.send(TaskEvent::State(final_state));
 
-    let result = state.finish(TaskState::Completed, hashes, None);
+    let result = state.finish(final_state, hashes, None);
     let effective_path = if scene == Scene::ReportFail {
         Some(invalid_report_path(report_path.as_deref()))
     } else {

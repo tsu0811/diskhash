@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::task::TaskState;
 use crate::util::{format_utc, human_bytes, human_duration};
 
-use super::HtmlReport;
+use super::{DigestStream, HtmlReport};
 
 /// Render the complete standalone HTML document.
 pub fn render_html(report: &HtmlReport) -> String {
@@ -37,6 +37,7 @@ pub fn render_html(report: &HtmlReport) -> String {
     render_read_summary(&mut h, report);
     h.push_str("</div>\n");
     render_hashes(&mut h, report);
+    render_unreadable_ranges(&mut h, report);
     render_read_errors(&mut h, report);
     render_environment(&mut h, report);
     render_limitations(&mut h, report);
@@ -82,13 +83,31 @@ fn render_status(h: &mut String, report: &HtmlReport) {
         "<div class=\"status-line\"><span class=\"dot\"></span><strong>哈希状态：{}</strong></div>",
         escape_html(report.hash_status.label_zh())
     );
-    let _ = writeln!(
-        h,
-        "<p class=\"status-note\">实际读取 {} / 目标 {}（{:.4}%）</p>",
-        escape_html(&human_bytes(report.read.bytes_read)),
-        escape_html(&human_bytes(report.read.target_bytes)),
-        percent(report.read.bytes_read, report.read.target_bytes)
-    );
+    if report.read.bytes_zero_filled > 0 {
+        let _ = writeln!(
+            h,
+            "<p class=\"status-note\">设备实读 {} / 目标 {}（{:.4}%），零填充 {}，共处理 {}（100%）</p>",
+            escape_html(&human_bytes(report.read.bytes_read)),
+            escape_html(&human_bytes(report.read.target_bytes)),
+            percent(report.read.bytes_read, report.read.target_bytes),
+            escape_html(&human_bytes(report.read.bytes_zero_filled)),
+            escape_html(&human_bytes(report.read.bytes_processed)),
+        );
+        let _ = writeln!(
+            h,
+            "<p class=\"status-detail\"><strong>零填充</strong>：{} 个不可读范围、{} 字节以 0x00 填充后参与摘要；本摘要不等于完好介质上的哈希。</p>",
+            report.unreadable_ranges.len(),
+            report.read.bytes_zero_filled
+        );
+    } else {
+        let _ = writeln!(
+            h,
+            "<p class=\"status-note\">实际读取 {} / 目标 {}（{:.4}%）</p>",
+            escape_html(&human_bytes(report.read.bytes_read)),
+            escape_html(&human_bytes(report.read.target_bytes)),
+            percent(report.read.bytes_read, report.read.target_bytes)
+        );
+    }
     if let Some(failure) = &report.failure {
         let code = failure
             .win32_code
@@ -238,12 +257,30 @@ fn render_read_summary(h: &mut String, report: &HtmlReport) {
     );
     field(
         h,
-        "实际读取字节数",
+        "设备实读字节数",
         &format!("{} 字节（{}）", r.bytes_read, human_bytes(r.bytes_read)),
     );
     field(
         h,
-        "完成比例",
+        "零填充字节数",
+        &format!(
+            "{} 字节（{}）",
+            r.bytes_zero_filled,
+            human_bytes(r.bytes_zero_filled)
+        ),
+    );
+    field(
+        h,
+        "参与摘要字节数",
+        &format!(
+            "{} 字节（{}）",
+            r.bytes_processed,
+            human_bytes(r.bytes_processed)
+        ),
+    );
+    field(
+        h,
+        "设备可读比例",
         &format!("{:.4}%", percent(r.bytes_read, r.target_bytes)),
     );
     field(
@@ -251,6 +288,16 @@ fn render_read_summary(h: &mut String, report: &HtmlReport) {
         "读取块大小",
         &format!("{} 字节（{}）", r.block_size, human_bytes(r.block_size)),
     );
+    field(
+        h,
+        "最小读取粒度",
+        &format!(
+            "{} 字节（{}）",
+            report.min_read_unit,
+            human_bytes(report.min_read_unit)
+        ),
+    );
+    field(h, "读取错误策略", report.read_error_policy.label_zh());
     field(h, "读取调用次数", &r.read_calls.to_string());
     field(
         h,
@@ -265,7 +312,24 @@ fn render_read_summary(h: &mut String, report: &HtmlReport) {
             human_bytes(r.average_bytes_per_second.max(0.0) as u64)
         ),
     );
-    field(h, "读取错误记录数", &report.read_errors.len().to_string());
+    field(
+        h,
+        "不可读范围数",
+        &report.unreadable_ranges.len().to_string(),
+    );
+    field(
+        h,
+        "读取错误记录数",
+        &if report.read_errors_omitted > 0 {
+            format!(
+                "{}（另有 {} 条超出上限未保留）",
+                report.read_errors.len(),
+                report.read_errors_omitted
+            )
+        } else {
+            report.read_errors.len().to_string()
+        },
+    );
     section_end(h);
 }
 
@@ -300,10 +364,61 @@ fn render_hashes(h: &mut String, report: &HtmlReport) {
         );
     }
     h.push_str("</tbody>\n</table>\n</div>\n");
+    match report.digest_stream {
+        DigestStream::DeviceBytes => {
+            h.push_str(
+                "<p class=\"muted\">摘要覆盖的字节流：设备实际返回的全部字节，未做任何填充或替换。</p>\n",
+            );
+        }
+        DigestStream::DeviceBytesWithZeroFill => {
+            h.push_str(
+                "<div class=\"notice\">摘要覆盖的字节流：设备实际返回的字节 + 不可读范围以 0x00 填充。摘要覆盖完整目标范围，但与完好介质上的哈希不同，不能作为介质内容未被替换的证明。</div>\n",
+            );
+        }
+    }
     if report.hashes.iter().any(|hash| !hash.complete) {
         h.push_str("<div class=\"notice\">注意：存在未覆盖完整目标范围的摘要，不能作为目标范围哈希使用。</div>\n");
     }
     h.push_str("</section>\n");
+}
+
+/// Final unreadable ranges: one row per range, already merged when contiguous.
+/// The whole section is omitted when there is nothing to show.
+fn render_unreadable_ranges(h: &mut String, report: &HtmlReport) {
+    if report.unreadable_ranges.is_empty() {
+        return;
+    }
+    h.push_str("<section class=\"block\">\n<h2>不可读范围（零填充）</h2>\n");
+    let total: u64 = report
+        .unreadable_ranges
+        .iter()
+        .map(|range| range.length)
+        .fold(0u64, u64::saturating_add);
+    let _ = writeln!(
+        h,
+        "<p class=\"muted\">共 {} 个范围、{} 字节（{}），在读取策略「{}」下以 0x00 填充。偏移为设备绝对偏移。</p>",
+        report.unreadable_ranges.len(),
+        total,
+        escape_html(&human_bytes(total)),
+        escape_html(report.read_error_policy.label_zh())
+    );
+    h.push_str("<div class=\"table-wrap\"><table class=\"grid\">\n");
+    h.push_str("<thead><tr><th>起始偏移</th><th>长度</th><th>结束偏移</th><th>Win32 错误码</th><th>最终重试</th><th>拆分深度</th><th>填充字节</th></tr></thead>\n<tbody>\n");
+    for range in &report.unreadable_ranges {
+        let _ = writeln!(
+            h,
+            "<tr><td>{}</td><td>{}（{}）</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>0x{:02X}</td></tr>",
+            range.offset,
+            range.length,
+            escape_html(&human_bytes(range.length)),
+            range.offset.saturating_add(range.length),
+            range.win32_code,
+            range.retry_count,
+            range.split_depth,
+            range.fill_byte
+        );
+    }
+    h.push_str("</tbody>\n</table>\n</div>\n</section>\n");
 }
 
 fn render_read_errors(h: &mut String, report: &HtmlReport) {
@@ -311,22 +426,25 @@ fn render_read_errors(h: &mut String, report: &HtmlReport) {
     if report.read_errors.is_empty() {
         let _ = writeln!(
             h,
-            "<p class=\"muted\">无读取错误记录。重试策略：每个范围最多重试 {} 次，并受拆分深度 {} 上限约束；任何重试、短读或拆分都会记录。</p>",
+            "<p class=\"muted\">无读取错误记录。恢复链：每个范围最多重试 {} 次，失败后按扇区对齐拆分，直到范围不大于最小读取粒度 {} 字节；任何重试、短读或拆分都会记录。</p>",
             crate::task::MAX_RETRIES_PER_READ,
-            crate::task::MAX_SPLIT_DEPTH
+            report.min_read_unit
         );
         h.push_str("</section>\n");
         return;
     }
 
+    if report.read_errors_omitted > 0 {
+        let _ = writeln!(
+            h,
+            "<p class=\"muted\">仅保留前 {} 条明细，另有 {} 条超出上限未保留；不可读范围始终完整记录。</p>",
+            report.read_errors.len(),
+            report.read_errors_omitted
+        );
+    }
     h.push_str("<div class=\"table-wrap\"><table class=\"grid\">\n");
-    h.push_str("<thead><tr><th>偏移</th><th>请求字节</th><th>实际字节</th><th>Win32 错误码</th><th>分类</th><th>性质</th><th>重试</th><th>拆分</th><th>说明</th></tr></thead>\n<tbody>\n");
+    h.push_str("<thead><tr><th>偏移</th><th>请求字节</th><th>实际字节</th><th>Win32 错误码</th><th>分类</th><th>处理</th><th>重试</th><th>拆分</th><th>说明</th></tr></thead>\n<tbody>\n");
     for error in &report.read_errors {
-        let severity = if error.fatal {
-            "<span class=\"badge fatal\">致命（任务失败）</span>"
-        } else {
-            "<span class=\"badge\">短读（已继续）</span>"
-        };
         let actual = error
             .actual_bytes
             .map(|v| v.to_string())
@@ -356,13 +474,27 @@ fn render_read_errors(h: &mut String, report: &HtmlReport) {
             escape_html(&actual),
             escape_html(&code),
             escape_html(error.error_class.label_zh()),
-            severity,
+            action_badge(error),
             error.retries,
             escape_html(&split),
             escape_html(&error.message)
         );
     }
     h.push_str("</tbody>\n</table>\n</div>\n</section>\n");
+}
+
+/// How the runner acted on a failed attempt. The fatal case keeps its own
+/// styling so a reader can still tell a stopped task from a recovered one.
+fn action_badge(error: &crate::task::ReadErrorRecord) -> String {
+    match error.action {
+        crate::task::ReadErrorAction::Abort => {
+            "<span class=\"badge fatal\">终止（任务失败）</span>".to_string()
+        }
+        crate::task::ReadErrorAction::ZeroFill => {
+            "<span class=\"badge fill\">零填充（已继续）</span>".to_string()
+        }
+        other => format!("<span class=\"badge\">{}</span>", other.label_zh()),
+    }
 }
 
 fn render_environment(h: &mut String, report: &HtmlReport) {
@@ -461,6 +593,7 @@ fn percent(bytes_read: u64, total: u64) -> f64 {
 fn status_class(state: TaskState) -> &'static str {
     match state {
         TaskState::Completed => "ok",
+        TaskState::CompletedWithZeroFill => "warn",
         TaskState::Failed => "bad",
         TaskState::Cancelled => "warn",
         _ => "pending",
@@ -475,6 +608,7 @@ fn state_code(state: TaskState) -> &'static str {
         TaskState::Finalizing => "finalizing",
         TaskState::Cancelling => "cancelling",
         TaskState::Completed => "completed",
+        TaskState::CompletedWithZeroFill => "completed_with_zero_fill",
         TaskState::Failed => "failed",
         TaskState::Cancelled => "cancelled",
     }
@@ -652,6 +786,7 @@ tr.incomplete td { background: #fff4d6; }
   white-space: nowrap;
 }
 .badge.fatal { color: var(--bad); background: var(--bad-bg); border-color: #efb4ae; }
+.badge.fill { color: var(--warn); background: var(--warn-bg); border-color: #e3c26b; }
 ol.limits { margin: 0; padding-left: 18px; font-size: 12px; }
 ol.limits li { margin: 2px 0; }
 footer {

@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" width="112" height="112" alt="DiskHash logo">
 </p>
 
-# DiskHash V1.1
+# DiskHash V1.2
 
 Windows x64 物理磁盘**只读**哈希工具。单个 `diskhash.exe` 同时提供 GUI 与 CLI，二者共用同一套 Core（设备访问、身份复核、分区布局、哈希、任务状态、错误分类与报告）。
 
@@ -12,7 +12,7 @@ Windows x64 物理磁盘**只读**哈希工具。单个 `diskhash.exe` 同时提
 - `diskhash-gui`：eframe/egui 界面，仅通过 Core 公共 API 工作。
 - `diskhash-app`：可执行入口；无参数启动 GUI，其余参数交给 CLI。
 
-## V1.1 能力
+## V1.2 能力
 
 - 读取目标为 `\\.\PhysicalDriveN` 的完整容量，或 GUI 中选择的单个已识别分区。
 - 仅以 `GENERIC_READ` 打开设备；不申请写权限，不调用写入/格式化/分区/卸载/锁定卷 API。
@@ -21,11 +21,34 @@ Windows x64 物理磁盘**只读**哈希工具。单个 `diskhash.exe` 同时提
 - 分区 Hash 直接使用物理磁盘句柄 + 分区偏移/长度，不遍历盘符文件，不把文件系统逻辑内容当作分区原始字节。
 - 分区任务开始读取前重新读取分区布局，核对编号、起始偏移、长度、分区表类型与原始类型标识；布局变化或无法复核时拒绝执行，整盘任务不受影响。
 - 8 态任务生命周期（含 `Cancelling`）；同步读取在取消时等待当前 I/O 安全返回，终态前不 finalize、不产生部分摘要。
-- 有上限重试（每范围最多 2 次）与按逻辑扇区对齐的有限拆分恢复（深度上限 8）；所有重试/拆分记录可审计。
-- 只有实际读取字节数严格等于目标长度且没有未恢复错误时才 `Completed`；失败/取消不生成完整摘要，不补零、不跳过、不重复。
-- 单文件、自包含、离线可打开的 HTML 报告；报告 schema `1.1`，包含整盘/分区目标、设备字段、读取统计、错误详情、Windows 版本与一致性限制。
+- 有上限重试（每范围最多 2 次）与按逻辑扇区对齐的有限拆分恢复；拆分在范围不大于最小恢复粒度时停止（默认 32 KiB，可选精细 4 KiB，且不小于逻辑扇区大小）。所有重试/拆分记录可审计。
+- 读取错误策略可选：零填充容错模式（**默认**，仅对 Win32 23/27/30 介质读取错误记录不可读范围、向所有哈希器输入等长 `0x00` 后继续）或严格模式（恢复链用尽即任务失败，与 v1.1.1 一致）。设备断开、句柄被拒绝、未知错误码、提前 EOF 与用户取消永不零填充。GUI 底栏常驻提示当前策略，CLI 完成含零填充时返回退出码 7。
+- 零填充完成的任务状态为 `CompletedWithZeroFill`，摘要明确标注为「设备可读字节 + 不可读范围的 0x00 填充」合成数据流，不等同于完好介质上的哈希。
+- 只有设备实读字节与零填充字节之和严格等于目标长度时才产生完整摘要；失败/取消不生成完整摘要，不补零、不跳过、不重复。
+- 单文件、自包含、离线可打开的 HTML 报告；报告 schema `1.2`，包含整盘/分区目标、设备字段、读取统计、读取错误策略与最小粒度、不可读范围表、摘要语义、错误详情、Windows 版本与一致性限制。
 - GUI 报告写入/重试在后台线程执行；关窗时会等待运行中任务安全取消和资源清理；默认报告路径冲突会自动唯一化，旧报告不会被误认成本次报告。
 - 任务列表支持“全部计算”顺序/并行模式：顺序严格逐个执行；并行仅在不同设备之间并发，同一设备上的任务保持排队互斥；支持“全部停止”一次性安全取消当前所有运行任务。
+
+## 构建
+
+工具链只使用绿色目录，不做系统级安装或全局环境变更。构建经固定包装脚本：
+
+```bat
+cd /d G:\DevWorkspace\DiskHash\dev\qoder
+scripts\cargo.cmd build --release --offline
+```
+
+包装脚本默认使用 `G:\DevWorkspace\.tooling`；如需换到其它绿色工具链目录，可先设置 `DISKHASH_TOOLING`，不会修改系统环境。
+
+产物：`G:\DevWorkspace\DiskHash\dev\qoder\target\release\diskhash.exe`。
+
+常用检查：
+
+```bat
+scripts\cargo.cmd fmt --all -- --check
+scripts\cargo.cmd clippy --workspace --all-targets --offline -- -D warnings
+scripts\cargo.cmd test --offline --workspace
+```
 
 ## 使用
 
@@ -59,12 +82,14 @@ diskhash.exe hash --disk 2 --algorithms sha256 --no-report --yes --allow-indeter
 - `--algorithms`：必填，逗号分隔；重复项去重。
 - `--block-size-mib`：1–64 MiB，默认 8。
 - `--report PATH`：HTML 报告路径；缺省时写当前目录的 `DiskHash-<任务ID>.html`；`--no-report` 明确不生成。
-- `--json`：stdout 只输出稳定 schema `1.1` 的 JSON 摘要（进度与提示走 stderr）。
+- `--read-error-policy`：`zero-fill`（默认）或 `strict`。
+- `--min-read-unit`：坏块定位粒度（字节），默认 32768，精细模式可用 4096。
+- `--json`：stdout 只输出稳定 schema `1.2` 的 JSON 摘要（进度与提示走 stderr）。
 - `--yes`：跳过交互确认，仅用于自动化；不会绕过设备打开或完整性校验。
 - `--allow-indeterminate`：仅非交互自动化使用；身份为 `Indeterminate` 时允许继续，仍需 `--yes`，且不能绕过 `Mismatch`。
 - `--quiet`：减少进度输出，保留错误与最终状态。
 
-CLI 当前不暴露分区参数，默认整盘；分区目标是 GUI/Core 能力。设备枚举失败不会跳过身份复核，而是进入同一三态判定。
+CLI 本轮不暴露分区参数，默认整盘；分区目标是 GUI/Core 能力（Q10 记录于 `../../doc/dev_notes_v1.1.md`）。设备枚举失败不再授予“直接打开并跳过身份复核”的兼容路径，而是进入同一三态判定。
 
 完整参数说明见 [docs/CLI.md](docs/CLI.md)。
 
@@ -79,6 +104,7 @@ CLI 当前不暴露分区参数，默认整盘；分区目标是 GUI/Core 能力
 | 4 | 读取失败、提前 EOF、设备断开 |
 | 5 | 用户取消 |
 | 6 | 哈希成功但报告写入失败 |
+| 7 | 完成但含零填充（摘要对应合成数据流） |
 
 ## 安全边界
 
@@ -100,24 +126,17 @@ docs/                   使用说明、安全边界、依赖与变更记录
 scripts/cargo.cmd       使用 .tooling 的构建包装脚本
 ```
 
-## 文档
+## 文档与证据
 
 - [CLI 参数说明](docs/CLI.md)
 - [安全边界与使用限制](docs/SECURITY.md)
 - [依赖与许可证](docs/DEPENDENCIES.md)
 - [变更记录](docs/CHANGELOG.md)
-
-## 许可证
-
-本项目采用 [Apache License 2.0](LICENSE) 开源协议。
-
-Copyright 2026 tsu0811
-
-依赖 crate 的许可证见 [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md)。
+- 内部验证记录、覆盖矩阵、报告样例和验收截图已归档到 `../../archive/dev-qoder-evidence/`。
 
 ## 版本
 
-- 应用版本：1.1.1
-- 报告 schema：1.1
-- CLI JSON 摘要 schema：1.1
+- 应用版本：1.2.1
+- 报告 schema：1.2
+- CLI JSON 摘要 schema：1.2（`list --json` 仍为 1.1，结构未变）
 - Release 构建不启用 `mock`/`screenshot` feature
