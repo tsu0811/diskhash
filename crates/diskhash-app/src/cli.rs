@@ -13,8 +13,9 @@ use diskhash_core::error::FailureKind;
 use diskhash_core::hashing::Algorithm;
 use diskhash_core::report::{default_file_name, generate_and_write, ReportStatus};
 use diskhash_core::task::{
-    run_hash_task_with_confirmation, HashProgress, HashTaskConfig, ReadErrorPolicy, TaskEvent,
-    TaskResult, TaskState, DEFAULT_MIN_READ_UNIT, MAX_MIN_READ_UNIT,
+    run_hash_task_with_confirmation, HashProgress, HashTaskConfig, ReadErrorAction, ReadErrorClass,
+    ReadErrorPolicy, ReadErrorRecord, TaskEvent, TaskResult, TaskState, DEFAULT_MIN_READ_UNIT,
+    MAX_MIN_READ_UNIT,
 };
 use diskhash_core::util::{human_bytes, human_duration};
 use serde::Serialize;
@@ -461,7 +462,7 @@ fn run_hash(args: HashArgs) -> i32 {
     let show_progress = !args.quiet && crate::support::stderr_is_terminal();
     let mut last_print = Instant::now();
     let mut last_line_len = 0usize;
-    let mut short_reads = 0u64;
+    let mut tally = ReadTally::default();
 
     let allow_indeterminate = args.allow_indeterminate;
     let mut confirm_indeterminate = |check: &IdentityCheckResult| {
@@ -520,14 +521,13 @@ fn run_hash(args: HashArgs) -> i32 {
                 }
             }
             TaskEvent::ReadError(error) => {
+                tally.record(&error);
                 if error.fatal {
                     if show_progress && last_line_len > 0 {
                         errln!();
                         last_line_len = 0;
                     }
                     errln!("读取错误：偏移 {} 字节：{}", error.offset, error.message);
-                } else {
-                    short_reads += 1;
                 }
             }
             TaskEvent::UnreadableRange(range) => {
@@ -572,8 +572,18 @@ fn run_hash(args: HashArgs) -> i32 {
         None => ReportStatus::NotRequested,
     };
 
-    if short_reads > 0 {
-        errln!("发生 {short_reads} 次短读，已按实际读取字节继续；详细记录见结果与报告。");
+    if tally.short_reads > 0 {
+        errln!(
+            "发生 {} 次短读，已按实际读取字节继续；详细记录见结果与报告。",
+            tally.short_reads
+        );
+    }
+    if tally.retries > 0 || tally.splits > 0 {
+        errln!(
+            "读取恢复：重试 {} 次、拆分 {} 次；详细记录见结果与报告。",
+            tally.retries,
+            tally.splits
+        );
     }
 
     let code = compute_exit_code(&result, &report_status);
@@ -910,6 +920,32 @@ fn opt_bool(value: Option<bool>) -> &'static str {
     }
 }
 
+/// A media fault that was retried, split or zero-filled is not a short read:
+/// only `PartialRead` means the device returned fewer bytes than requested.
+#[derive(Default)]
+struct ReadTally {
+    short_reads: u64,
+    retries: u64,
+    splits: u64,
+}
+
+impl ReadTally {
+    fn record(&mut self, error: &ReadErrorRecord) {
+        if error.fatal {
+            return;
+        }
+        if error.error_class == ReadErrorClass::PartialRead {
+            self.short_reads += 1;
+            return;
+        }
+        match error.action {
+            ReadErrorAction::Retry => self.retries += 1,
+            ReadErrorAction::Split => self.splits += 1,
+            ReadErrorAction::ZeroFill | ReadErrorAction::Abort => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +1013,53 @@ mod tests {
             INDETERMINATE_PROMPT,
             "无法可靠验证当前磁盘与任务创建时的设备身份，是否仍要继续？"
         );
+    }
+
+    #[test]
+    fn media_fault_recoveries_are_not_counted_as_short_reads() {
+        let record = |error_class, action, fatal| ReadErrorRecord {
+            offset: 20610809856,
+            requested_bytes: 8 * 1024 * 1024,
+            actual_bytes: None,
+            win32_code: Some(23),
+            message: String::new(),
+            retries: 2,
+            fatal,
+            error_class,
+            split: None,
+            action,
+        };
+        let mut tally = ReadTally::default();
+        tally.record(&record(
+            ReadErrorClass::MediaFault,
+            ReadErrorAction::Retry,
+            false,
+        ));
+        tally.record(&record(
+            ReadErrorClass::MediaFault,
+            ReadErrorAction::Split,
+            false,
+        ));
+        tally.record(&record(
+            ReadErrorClass::MediaFault,
+            ReadErrorAction::ZeroFill,
+            false,
+        ));
+        tally.record(&record(
+            ReadErrorClass::MediaFault,
+            ReadErrorAction::Abort,
+            true,
+        ));
+        assert_eq!(
+            (tally.short_reads, tally.retries, tally.splits),
+            (0, 1, 1),
+            "重试/拆分/零填充都不得计入短读"
+        );
+
+        let mut partial = record(ReadErrorClass::PartialRead, ReadErrorAction::Retry, false);
+        partial.actual_bytes = Some(4096);
+        partial.win32_code = None;
+        tally.record(&partial);
+        assert_eq!((tally.short_reads, tally.retries, tally.splits), (1, 1, 1));
     }
 }

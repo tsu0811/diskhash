@@ -136,7 +136,7 @@ scripts/cargo.cmd       使用 .tooling 的构建包装脚本
 
 ## 版本
 
-- 应用版本：1.2.1
+- 应用版本：1.2.2
 - 报告 schema：1.2
 - CLI JSON 摘要 schema：1.2（`list --json` 仍为 1.1，结构未变）
 - Release 构建不启用 `mock`/`screenshot` feature

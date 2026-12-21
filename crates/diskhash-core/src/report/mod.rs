@@ -326,7 +326,7 @@ fn limitation_texts(result: &TaskResult) -> Vec<String> {
             .to_string(),
         "本程序只申请读取权限，不提供写入、擦除、格式化、分区修改、卷锁定或卷卸载功能。"
             .to_string(),
-        "SHA-2 算法族（SHA-256/384/512）对应 NIST FIPS 180-4；SHA-3 算法族对应 NIST FIPS 202。SM3 为 GB/T 32905-2016 中国国密标准算法，不属于 NIST FIPS-approved 算法。本程序本身未经过 FIPS 140 验证。"
+        "SHA-2 算法族（SHA-256/384/512）对应 NIST FIPS 180-4；SHA-3 算法族对应 NIST FIPS 202；SM3 为 GB/T 32905-2016 中国国密标准算法。"
             .to_string(),
     ];
     if result.has_zero_fill() {
@@ -432,7 +432,7 @@ mod tests {
         assert!(html.contains("SHA-256"));
         assert!(html.contains("SM3"));
         assert!(html.contains("GB/T 32905-2016"));
-        assert!(html.contains("FIPS 140"));
+        assert!(html.contains("NIST FIPS 180-4"));
         assert!(html.contains("报告导出状态"));
         for hash in &result.hashes {
             assert!(
