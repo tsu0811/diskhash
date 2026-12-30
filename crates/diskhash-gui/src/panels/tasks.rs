@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use diskhash_core::report::ReportStatus;
 use diskhash_core::task::{ReadErrorPolicy, TaskState};
 use diskhash_core::util::{human_bytes, human_duration};
 use eframe::egui::{self, Margin, RichText, Stroke};
@@ -169,10 +170,10 @@ fn task_card(
                 ui.add_space(space::XS);
             }
 
-            if !active
-                && matches!(task.outcome, Some(TaskState::Failed | TaskState::Cancelled))
-                && task.result.is_some()
-            {
+            // Every finished card can open the full result, whatever its
+            // outcome: the export entry and the zero-fill ranges only live
+            // there.
+            if !active && task.result.is_some() {
                 if widgets::secondary_button_sized(
                     ui,
                     p,
@@ -340,11 +341,19 @@ fn algorithms_text(task: &TaskItem) -> String {
         .join("、")
 }
 
-fn report_text(task: &TaskItem) -> &'static str {
-    if task.report_path.is_some() {
-        "HTML 报告"
-    } else {
-        "无 HTML 报告"
+/// What the card says about its report: the plan before the first run, the
+/// real outcome afterwards. A failed export must never read as "saved".
+fn report_text(task: &TaskItem) -> String {
+    if task.report_path.is_none() {
+        return "无 HTML 报告".to_string();
+    }
+    match task.outcome {
+        None => "HTML 报告".to_string(),
+        Some(_) => match task.report_status {
+            ReportStatus::Written { .. } => "HTML 报告：已保存".to_string(),
+            ReportStatus::Failed { .. } => "HTML 报告：写入失败".to_string(),
+            ReportStatus::NotRequested => "HTML 报告：未生成".to_string(),
+        },
     }
 }
 
@@ -412,4 +421,73 @@ fn zero_fill_text(task: &TaskItem, active: bool, running: Option<&RunningTask>) 
         human_bytes(filled),
         ranges
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use diskhash_core::device::{DeviceId, DeviceSnapshot};
+    use diskhash_core::hashing::Algorithm;
+    use diskhash_core::task::HashTaskConfig;
+
+    fn card(
+        report_path: Option<std::path::PathBuf>,
+        outcome: Option<TaskState>,
+        report_status: ReportStatus,
+    ) -> TaskItem {
+        let device = DeviceId::new(9);
+        TaskItem {
+            id: 1,
+            config: HashTaskConfig::new(device.clone(), vec![Algorithm::Sha256], 8 * 1024 * 1024),
+            snapshot: DeviceSnapshot::unknown(&device),
+            report_path,
+            outcome,
+            result: None,
+            report_status,
+        }
+    }
+
+    #[test]
+    fn a_card_reports_the_real_export_state() {
+        let path = std::path::PathBuf::from("report.html");
+        assert_eq!(
+            report_text(&card(
+                None,
+                Some(TaskState::Completed),
+                ReportStatus::NotRequested
+            )),
+            "无 HTML 报告"
+        );
+        assert_eq!(
+            report_text(&card(Some(path.clone()), None, ReportStatus::NotRequested)),
+            "HTML 报告"
+        );
+        assert_eq!(
+            report_text(&card(
+                Some(path.clone()),
+                Some(TaskState::Completed),
+                ReportStatus::Written { path: path.clone() }
+            )),
+            "HTML 报告：已保存"
+        );
+        assert_eq!(
+            report_text(&card(
+                Some(path.clone()),
+                Some(TaskState::Completed),
+                ReportStatus::Failed {
+                    path: path.clone(),
+                    error: "拒绝访问".to_string()
+                }
+            )),
+            "HTML 报告：写入失败"
+        );
+        assert_eq!(
+            report_text(&card(
+                Some(path),
+                Some(TaskState::Completed),
+                ReportStatus::NotRequested
+            )),
+            "HTML 报告：未生成"
+        );
+    }
 }

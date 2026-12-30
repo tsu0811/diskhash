@@ -88,6 +88,7 @@ pub enum ReadErrorPolicy {
     Strict,
     /// Record the unreadable range, feed an equal number of `0x00` bytes to
     /// every hasher and keep reading the rest of the target.
+    #[serde(alias = "zero_fill_continue")]
     ZeroFillAndContinue,
 }
 
@@ -100,7 +101,7 @@ impl ReadErrorPolicy {
     pub const fn as_str(self) -> &'static str {
         match self {
             ReadErrorPolicy::Strict => "strict",
-            ReadErrorPolicy::ZeroFillAndContinue => "zero_fill_continue",
+            ReadErrorPolicy::ZeroFillAndContinue => "zero_fill_and_continue",
         }
     }
 
@@ -633,13 +634,16 @@ impl ReadRunner<'_> {
         self.unreadable_ranges.push(range);
     }
 
-    /// Feed exactly `len` zero bytes to every hasher, in offset order.
-    fn feed_zeros(&mut self, mut len: u64) -> Result<(), RangeFailure> {
-        while len > 0 {
+    /// Feed zero bytes to every hasher until `len` is consumed or the task is
+    /// cancelled. Returns how many bytes were really committed, so a cancelled
+    /// fill keeps its true prefix instead of claiming the whole range.
+    fn feed_zeros(&mut self, len: u64) -> Result<u64, RangeFailure> {
+        let mut committed = 0u64;
+        while committed < len {
             if self.cancelled() {
-                return Err(RangeFailure::Cancelled);
+                return Ok(committed);
             }
-            let count = len.min(self.zeros.len() as u64) as usize;
+            let count = (len - committed).min(self.zeros.len() as u64) as usize;
             self.collection.update(&self.zeros[..count]);
             self.stats.bytes_zero_filled = self
                 .stats
@@ -651,9 +655,9 @@ impl ReadRunner<'_> {
                     "零填充字节计数溢出",
                 ))
             })?;
-            len -= count as u64;
+            committed += count as u64;
         }
-        Ok(())
+        Ok(committed)
     }
 
     /// A failed read may only be replaced by zero fill when the policy allows
@@ -895,16 +899,24 @@ impl ReadRunner<'_> {
                     }
 
                     if let Some(code) = fillable_code {
-                        self.push_unreadable(UnreadableRange {
-                            offset: current_start,
-                            length: remaining,
-                            win32_code: code,
-                            retry_count: attempt,
-                            split_depth: depth,
-                            fill_byte: 0,
-                        });
-                        self.feed_zeros(remaining)?;
+                        // Commit the replacement bytes first, then record and
+                        // announce exactly what was committed: a cancelled fill
+                        // must not claim a range that never reached the hashers.
+                        let committed = self.feed_zeros(remaining)?;
+                        if committed > 0 {
+                            self.push_unreadable(UnreadableRange {
+                                offset: current_start,
+                                length: committed,
+                                win32_code: code,
+                                retry_count: attempt,
+                                split_depth: depth,
+                                fill_byte: 0,
+                            });
+                        }
                         self.maybe_emit_progress(false);
+                        if committed < remaining {
+                            return Err(RangeFailure::Cancelled);
+                        }
                         return Ok(());
                     }
 

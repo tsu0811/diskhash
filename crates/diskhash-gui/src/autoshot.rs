@@ -70,7 +70,8 @@ impl AutoShot {
             "task" | "partition" => {
                 if self.phase == 0 && !app.scanning && app.phase_ready() {
                     if self.scenario == "partition" && !app.partitions().is_empty() {
-                        app.selected_partition = Some(app.partitions()[0].index);
+                        let chosen = app.partitions().first().cloned();
+                        app.select_partition(chosen.as_ref());
                     }
                     app.add_task();
                     self.phase = 1;
@@ -89,7 +90,8 @@ impl AutoShot {
                     self.phase_started = Instant::now();
                 }
                 if self.phase == 1 && !app.partitions().is_empty() {
-                    app.selected_partition = Some(app.partitions()[0].index);
+                    let chosen = app.partitions().first().cloned();
+                    app.select_partition(chosen.as_ref());
                     app.add_task();
                     self.phase = 2;
                     self.phase_started = Instant::now();
@@ -312,7 +314,8 @@ impl AutoShot {
             "result" | "partition_result" | "identity_mismatch" | "identity_indeterminate" => {
                 if self.phase == 0 && !app.scanning && app.phase_ready() {
                     if self.scenario == "partition_result" && !app.partitions().is_empty() {
-                        app.selected_partition = Some(app.partitions()[0].index);
+                        let chosen = app.partitions().first().cloned();
+                        app.select_partition(chosen.as_ref());
                     }
                     app.add_task();
                     if let Some(task) = app.tasks.last() {

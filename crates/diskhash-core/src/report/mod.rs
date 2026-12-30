@@ -257,9 +257,27 @@ pub fn generate_and_write(
     path: &Path,
     options: &ReportOptions,
 ) -> Result<HtmlReport, ReportError> {
+    generate_and_write_with(result, path, options, Overwrite::Replace)
+}
+
+/// What to do when the report target already exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overwrite {
+    /// Refuse: an existing report is never replaced silently.
+    Refuse,
+    /// Replace the target; the caller has explicitly asked for it.
+    Replace,
+}
+
+pub fn generate_and_write_with(
+    result: &TaskResult,
+    path: &Path,
+    options: &ReportOptions,
+    overwrite: Overwrite,
+) -> Result<HtmlReport, ReportError> {
     let report = build_report(result, options);
     let html = render_html(&report);
-    write_atomic(path, html.as_bytes())?;
+    write_atomic_with(path, html.as_bytes(), overwrite)?;
     Ok(report)
 }
 
@@ -271,6 +289,20 @@ pub fn default_file_name(task_id: &str) -> String {
 /// Write bytes to `path` atomically: write a hidden temp file in the same
 /// directory, flush + fsync it, then rename over the target.
 pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), ReportError> {
+    write_atomic_with(path, content, Overwrite::Replace)
+}
+
+pub fn write_atomic_with(
+    path: &Path,
+    content: &[u8],
+    overwrite: Overwrite,
+) -> Result<(), ReportError> {
+    if overwrite == Overwrite::Refuse && path.exists() {
+        return Err(ReportError::Exists(format!(
+            "{}。请手动删除该文件，或显式允许覆盖。",
+            path.display()
+        )));
+    }
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
@@ -293,20 +325,30 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<(), ReportError> {
         unique
     ));
 
-    let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp_path)?;
-        file.write_all(content)?;
-        file.flush()?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp_path, path)?;
-        Ok(())
-    })();
+    // Exclusive create: this run never truncates or reuses a temp file it did
+    // not create, so the cleanup below can never remove someone else's data.
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|e| {
+            ReportError::Io(format!("无法创建临时报告文件 {}：{e}", temp_path.display()))
+        })?;
 
-    result.map_err(|e| {
+    let written = file
+        .write_all(content)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
+    drop(file);
+
+    if let Err(error) = written.and_then(|()| std::fs::rename(&temp_path, path)) {
         let _ = std::fs::remove_file(&temp_path);
-        ReportError::Io(format!("写入报告 {} 失败：{e}", path.display()))
-    })
+        return Err(ReportError::Io(format!(
+            "写入报告 {} 失败：{error}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn limitation_texts(result: &TaskResult) -> Vec<String> {
@@ -329,9 +371,9 @@ fn limitation_texts(result: &TaskResult) -> Vec<String> {
         "SHA-2 算法族（SHA-256/384/512）对应 NIST FIPS 180-4；SHA-3 算法族对应 NIST FIPS 202；SM3 为 GB/T 32905-2016 中国国密标准算法。"
             .to_string(),
     ];
-    if result.has_zero_fill() {
+    if result.has_zero_fill() && result.has_complete_hashes() {
         items.push(format!(
-            "本任务在{}下完成：共 {} 个不可读范围、{} 字节无法从设备读取，这些范围按 0x00 填充后参与摘要计算。因此摘要覆盖的是「设备可读字节 + 不可读范围的零填充」，与原始介质内容不同，不能等同于该目标范围在完好介质上的哈希。",
+            "本任务在{}下完成：共 {} 个不可读范围、{} 字节无法从设备读取，这些范围按 0x00 填充后参与摘要计算。因此摘要覆盖的是「设备可读字节 + 不可读范围的零填充」；被替代范围的原始内容无法确认，摘要可能与该目标范围在完好介质上的哈希相同，也可能不同。",
             result.read_error_policy.label_zh(),
             result.unreadable_ranges.len(),
             result.bytes_zero_filled
@@ -342,6 +384,18 @@ fn limitation_texts(result: &TaskResult) -> Vec<String> {
         );
         items.push(
             "如需与完好介质的哈希比对，请先修复或更换介质后重新计算；本报告的摘要仅用于识别「同一份含坏块的读取结果」，不可用于证明介质内容未被替换。"
+                .to_string(),
+        );
+    } else if result.has_zero_fill() {
+        items.push(format!(
+            "本任务未完成：已处理 {} / {} 字节，其中 {} 个不可读范围共 {} 字节以 0x00 替代。未生成完整摘要，已处理的部分不能作为目标范围哈希使用。",
+            result.bytes_processed(),
+            result.total_bytes,
+            result.unreadable_ranges.len(),
+            result.bytes_zero_filled
+        ));
+        items.push(
+            "零填充只针对已确认的介质读取错误（Win32 错误 23/27/30）；设备断开、句柄被拒绝、未知错误码与用户取消都不会被零填充，而是直接终止任务。"
                 .to_string(),
         );
     } else {

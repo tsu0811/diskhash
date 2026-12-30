@@ -6,12 +6,12 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use diskhash_core::device::{
-    enumerate_devices, enumerate_partitions, DeviceId, DeviceSnapshot, IdentityCheckResult,
-    WindowsDeviceOpener,
+    disks_backing_path, enumerate_devices, enumerate_partitions, DeviceId, DeviceSnapshot,
+    IdentityCheckResult, WindowsDeviceOpener,
 };
 use diskhash_core::error::FailureKind;
 use diskhash_core::hashing::Algorithm;
-use diskhash_core::report::{default_file_name, generate_and_write, ReportStatus};
+use diskhash_core::report::{default_file_name, generate_and_write_with, Overwrite, ReportStatus};
 use diskhash_core::task::{
     run_hash_task_with_confirmation, HashProgress, HashTaskConfig, ReadErrorAction, ReadErrorClass,
     ReadErrorPolicy, ReadErrorRecord, TaskEvent, TaskResult, TaskState, DEFAULT_MIN_READ_UNIT,
@@ -79,6 +79,13 @@ const EXIT_REPORT: i32 = 6;
 /// Distinct from 0 so a script never mistakes a synthetic digest for a clean
 /// one.
 const EXIT_ZERO_FILL: i32 = 7;
+/// stdout could not be written in full, so anything on stdout is incomplete.
+/// Never reported as a successful run.
+const EXIT_OUTPUT: i32 = 8;
+/// Refused before reading: an output target sits on the disk being measured.
+const EXIT_SAME_DISK: i32 = 9;
+/// Refused before reading: the report target already exists.
+const EXIT_REPORT_EXISTS: i32 = 10;
 
 /// Machine-readable schema of `hash --json`.
 const HASH_SCHEMA_VERSION: &str = "1.2";
@@ -189,6 +196,14 @@ struct HashArgs {
     /// 减少进度输出，保留错误与最终状态
     #[arg(long)]
     quiet: bool,
+
+    /// 允许报告或重定向输出位于被测物理盘（会改变被测盘内容，摘要不可信）
+    #[arg(long)]
+    allow_same_disk_report: bool,
+
+    /// 允许覆盖已存在的报告文件（会销毁上一次报告）
+    #[arg(long)]
+    overwrite_report: bool,
 }
 
 pub fn run(args: &[OsString]) -> i32 {
@@ -335,6 +350,77 @@ struct HashSummaryJson<'a> {
     report: &'a ReportStatus,
 }
 
+/// Refuse before any read when an output target sits on the disk being
+/// measured, or when the report would replace an existing file. Both are
+/// decided before the device is opened, so a refused run never touches the
+/// measured disk.
+fn check_output_safety(
+    device: &DeviceId,
+    report_target: &ReportTarget,
+    allow_same_disk: bool,
+    overwrite: bool,
+) -> Result<(), i32> {
+    let mut probes: Vec<(String, PathBuf)> = Vec::new();
+    match report_target {
+        ReportTarget::None => {}
+        ReportTarget::Explicit(path) => probes.push(("报告".to_string(), path.clone())),
+        ReportTarget::DefaultDirectory(dir) => probes.push(("报告目录".to_string(), dir.clone())),
+    }
+    if let Some(path) = support::redirected_stdout_path() {
+        probes.push(("标准输出重定向".to_string(), path));
+    }
+    if let Some(path) = support::redirected_stderr_path() {
+        probes.push(("标准错误重定向".to_string(), path));
+    }
+
+    for (label, path) in &probes {
+        match disks_backing_path(path) {
+            Ok(disks) if disks.contains(&device.number) => {
+                if !allow_same_disk {
+                    errln!(
+                        "拒绝执行：{} {} 与被测磁盘 PhysicalDrive{} 位于同一物理盘。",
+                        label,
+                        path.display(),
+                        device.number
+                    );
+                    errln!("写入该位置会改变被测盘内容，本次摘要与后续比对都不可信。");
+                    errln!("请改用另一块物理盘上的位置（或使用 --no-report）；确认无误后可用 --allow-same-disk-report 强制继续。");
+                    return Err(EXIT_SAME_DISK);
+                }
+                errln!(
+                    "警告：{} {} 与被测磁盘位于同一物理盘，已按 --allow-same-disk-report 强制继续。",
+                    label,
+                    path.display()
+                );
+                errln!("警告：写入该位置会改变被测盘内容，本次摘要与后续比对都不可信。");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                errln!(
+                    "提示：无法验证{} {} 所在的物理盘（{error}）；继续执行。",
+                    label,
+                    path.display()
+                );
+            }
+        }
+    }
+
+    if let Some(path) = report_target.explicit_path() {
+        if path.exists() {
+            if !overwrite {
+                errln!("拒绝执行：报告目标已存在：{}", path.display());
+                errln!("覆盖会销毁上一次报告。请手动删除该文件、改用其他路径，或使用 --overwrite-report 显式覆盖。");
+                return Err(EXIT_REPORT_EXISTS);
+            }
+            errln!(
+                "警告：将覆盖已存在的报告 {}（已按 --overwrite-report 显式允许）。",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run_hash(args: HashArgs) -> i32 {
     let interactive = crate::support::stdin_is_terminal();
     if !args.yes && !interactive {
@@ -387,6 +473,15 @@ fn run_hash(args: HashArgs) -> i32 {
     } else {
         ReportTarget::DefaultDirectory(support::current_dir())
     };
+
+    if let Err(code) = check_output_safety(
+        &device,
+        &report_target,
+        args.allow_same_disk_report,
+        args.overwrite_report,
+    ) {
+        return code;
+    }
 
     let snapshot = match resolve_snapshot(&device) {
         Ok(snapshot) => snapshot,
@@ -553,22 +648,29 @@ fn run_hash(args: HashArgs) -> i32 {
         errln!();
     }
 
+    let overwrite = if args.overwrite_report {
+        Overwrite::Replace
+    } else {
+        Overwrite::Refuse
+    };
     let report_path = report_target.resolve(&result.task_id);
     let report_status = match &report_path {
-        Some(path) => match generate_and_write(&result, path, &support::report_options()) {
-            Ok(_) => {
-                errln!("报告已写入：{}", path.display());
-                ReportStatus::Written { path: path.clone() }
-            }
-            Err(error) => {
-                errln!("报告写入失败：{error}");
-                errln!("提示：哈希结果仍保留在本次输出中，可稍后重新导出报告。");
-                ReportStatus::Failed {
-                    path: path.clone(),
-                    error: error.to_string(),
+        Some(path) => {
+            match generate_and_write_with(&result, path, &support::report_options(), overwrite) {
+                Ok(_) => {
+                    errln!("报告已写入：{}", path.display());
+                    ReportStatus::Written { path: path.clone() }
+                }
+                Err(error) => {
+                    errln!("报告写入失败：{error}");
+                    errln!("提示：哈希结果仍保留在本次输出中，可稍后重新导出报告。");
+                    ReportStatus::Failed {
+                        path: path.clone(),
+                        error: error.to_string(),
+                    }
                 }
             }
-        },
+        }
         None => ReportStatus::NotRequested,
     };
 
@@ -603,6 +705,10 @@ fn run_hash(args: HashArgs) -> i32 {
         }
     } else {
         print_human_result(&result, &report_status);
+    }
+    if support::stdout_failed() {
+        errln!("标准输出写入失败：本次结果摘要可能不完整。");
+        return EXIT_OUTPUT;
     }
     code
 }

@@ -201,6 +201,8 @@ pub(crate) fn task_hash_modal(app: &mut DiskHashApp, ctx: &egui::Context) {
 
         match task.result.as_ref() {
             Some(result) if result.has_complete_hashes() => {
+                crate::panels::result::digest_provenance(ui, &p, result);
+                ui.add_space(space::SM);
                 let height = (ctx.screen_rect().height() - 240.0).clamp(180.0, 460.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, true])

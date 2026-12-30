@@ -14,6 +14,7 @@ diskhash.exe hash --disk <DISK> --algorithms <LIST> [--block-size-mib <MIB>]
                   [--read-error-policy <POLICY>] [--min-read-unit <BYTES>]
                   [--report <PATH> | --no-report] [--json] [--yes]
                   [--allow-indeterminate] [--quiet]
+                  [--allow-same-disk-report] [--overwrite-report]
 ```
 
 ## list
@@ -62,6 +63,8 @@ diskhash.exe hash --disk <DISK> --algorithms <LIST> [--block-size-mib <MIB>]
 | `--yes` | 跳过开始任务前的人工确认。stdin 不是终端且未给出 `--yes` 时以参数错误退出，避免自动化环境挂起。**不会跳过设备身份复核。** |
 | `--allow-indeterminate` | 仅在非交互模式下生效：当身份判定为 `Indeterminate` 时允许继续；仍需同时给出 `--yes`。交互模式下始终显示专用确认提示，本标志不会代替该提示。 |
 | `--quiet` | 关闭进度行，保留错误和最终结果。 |
+| `--allow-same-disk-report` | 允许报告位置或 stdout/stderr 重定向目标位于被测物理盘。**默认拒绝执行计算**（退出码 9），因为写入会改变被测盘内容，使本次与后续摘要都不可信。 |
+| `--overwrite-report` | 允许覆盖已存在的报告文件。**默认拒绝执行计算**（退出码 10），因为覆盖会销毁上一次报告。 |
 
 **目标范围**：CLI 本轮只支持整盘，`HashTaskConfig.partition=None`；GUI 支持整盘或单个已识别分区。该取舍记录于 `../../../doc/dev_notes_v1.1.md` 的 Q10。
 
@@ -134,7 +137,7 @@ CLI 与 GUI 共用 Core 的同一套判定：
 | `read_duration_ms` | 读取/哈希 pass 的耗时，不含报告写出；报告的平均吞吐以此计算。 |
 | `bytes_read` | 设备实际返回的字节数。 |
 | `bytes_zero_filled` | 以 `0x00` 填充参与摘要的字节数；严格模式下恒为 0。 |
-| `read_error_policy` | 本次运行生效的策略：`strict` 或 `zero_fill_continue`。 |
+| `read_error_policy` | 本次运行生效的策略：`strict` 或 `zero_fill_and_continue`（旧拼写 `zero_fill_continue` 仍可反序列化）。 |
 | `min_read_unit` | 本次运行生效的坏块定位粒度（已按逻辑扇区大小抬升）。 |
 | `read_errors` | 每次重试/短读/拆分记录，含 `offset`、`requested_bytes`、`actual_bytes`、`win32_code`、`message`、`retries`、`fatal`、`error_class`、`split`、`action`。 |
 | `read_errors_omitted` | 超出明细上限（4096 条）而未保留的记录数；`unreadable_ranges` 永不截断。 |
@@ -160,7 +163,18 @@ CLI 与 GUI 共用 Core 的同一套判定：
 
 以下情况**永远不会**被零填充：设备断开、句柄被拒绝、未知错误码、提前 EOF、用户取消。它们直接终止任务。
 
-零填充只发生在内存中，程序不会对源磁盘执行任何写入。零填充后的摘要对应「设备可读字节 + 不可读范围的 `0x00`」这一合成数据流，不等于完好介质上的哈希。
+零填充只发生在内存中，程序不会对源磁盘执行任何写入。零填充后的摘要对应「设备可读字节 + 不可读范围的 `0x00`」这一合成数据流；被替代范围的原始内容无法确认，摘要可能与完好介质上的哈希相同，也可能不同。
+
+### 输出位置安全
+
+报告与重定向输出都会写入文件，因此它们的落点必须与被测盘分开，否则会改变被测盘内容。
+
+- **开始读取之前**先解析输出位置所在卷的底层物理磁盘集合。不比较盘符：目录挂载点与跨盘卷可能让多个物理盘共用一个路径。报告位置、stdout 重定向、stderr 重定向三者都会检查。
+- 确认与被测盘同盘时**拒绝执行计算**（退出码 9），不打开设备、不读取任何字节。`--allow-same-disk-report` 可强制继续，但会在 stderr 给出明确警告。
+- 无法验证所在物理盘（例如网络路径）时，在 stderr 明确说明后继续执行。
+- 报告目标已存在时**拒绝执行计算**（退出码 10），要求手动删除或改用其他路径。`--overwrite-report` 可显式覆盖并给出警告。
+- 报告临时文件采用排他创建，失败清理只删除本次创建的文件。
+- 外壳的重定向会在程序启动前就创建文件，因此重定向到被测盘的情况只能检测并拒绝，不能预防。
 
 ### 退出码
 
@@ -174,6 +188,9 @@ CLI 与 GUI 共用 Core 的同一套判定：
 | 5 | 用户取消（含 Ctrl+C） |
 | 6 | 哈希成功但报告生成失败 |
 | 7 | 完成但含零填充（目标范围已全部处理，至少一个范围被填充）；零填充模式下出现坏块时的正常退出码 |
+| 8 | stdout 写入失败或无进展，stdout 上的摘要可能不完整 |
+| 9 | 拒绝执行：报告位置或 stdout/stderr 重定向目标位于被测物理盘 |
+| 10 | 拒绝执行：报告目标已存在且未显式允许覆盖 |
 
 报告失败不会把哈希结果改成失败：`state` 仍为 `completed`，`report.status=failed`，退出码为 6。零填充完成即使报告同时失败也保持退出码 7，避免脚本把合成摘要误判为干净结果。
 

@@ -83,29 +83,40 @@ fn render_status(h: &mut String, report: &HtmlReport) {
         "<div class=\"status-line\"><span class=\"dot\"></span><strong>哈希状态：{}</strong></div>",
         escape_html(report.hash_status.label_zh())
     );
+    let complete = !report.hashes.is_empty() && report.hashes.iter().all(|hash| hash.complete);
     if report.read.bytes_zero_filled > 0 {
         let _ = writeln!(
             h,
-            "<p class=\"status-note\">设备实读 {} / 目标 {}（{:.4}%），零填充 {}，共处理 {}（100%）</p>",
+            "<p class=\"status-note\">设备实读 {} / 目标 {}（{}），零填充 {}，共处理 {}（{}）</p>",
             escape_html(&human_bytes(report.read.bytes_read)),
             escape_html(&human_bytes(report.read.target_bytes)),
-            percent(report.read.bytes_read, report.read.target_bytes),
+            percent_text(report.read.bytes_read, report.read.target_bytes),
             escape_html(&human_bytes(report.read.bytes_zero_filled)),
             escape_html(&human_bytes(report.read.bytes_processed)),
+            percent_text(report.read.bytes_processed, report.read.target_bytes),
         );
-        let _ = writeln!(
-            h,
-            "<p class=\"status-detail\"><strong>零填充</strong>：{} 个不可读范围、{} 字节以 0x00 填充后参与摘要；本摘要不等于完好介质上的哈希。</p>",
-            report.unreadable_ranges.len(),
-            report.read.bytes_zero_filled
-        );
+        if complete {
+            let _ = writeln!(
+                h,
+                "<p class=\"status-detail\"><strong>零填充</strong>：{} 个不可读范围、{} 字节以 0x00 填充后参与摘要；被替代范围的原始内容无法确认，摘要可能与完好介质上的哈希相同，也可能不同。</p>",
+                report.unreadable_ranges.len(),
+                report.read.bytes_zero_filled
+            );
+        } else {
+            let _ = writeln!(
+                h,
+                "<p class=\"status-detail\"><strong>零填充</strong>：{} 个不可读范围、{} 字节以 0x00 替代；任务未完成，未生成完整摘要。</p>",
+                report.unreadable_ranges.len(),
+                report.read.bytes_zero_filled
+            );
+        }
     } else {
         let _ = writeln!(
             h,
-            "<p class=\"status-note\">实际读取 {} / 目标 {}（{:.4}%）</p>",
+            "<p class=\"status-note\">实际读取 {} / 目标 {}（{}）</p>",
             escape_html(&human_bytes(report.read.bytes_read)),
             escape_html(&human_bytes(report.read.target_bytes)),
-            percent(report.read.bytes_read, report.read.target_bytes)
+            percent_text(report.read.bytes_read, report.read.target_bytes)
         );
     }
     if let Some(failure) = &report.failure {
@@ -281,7 +292,7 @@ fn render_read_summary(h: &mut String, report: &HtmlReport) {
     field(
         h,
         "设备可读比例",
-        &format!("{:.4}%", percent(r.bytes_read, r.target_bytes)),
+        &percent_text(r.bytes_read, r.target_bytes),
     );
     field(
         h,
@@ -372,7 +383,7 @@ fn render_hashes(h: &mut String, report: &HtmlReport) {
         }
         DigestStream::DeviceBytesWithZeroFill => {
             h.push_str(
-                "<div class=\"notice\">摘要覆盖的字节流：设备实际返回的字节 + 不可读范围以 0x00 填充。摘要覆盖完整目标范围，但与完好介质上的哈希不同，不能作为介质内容未被替换的证明。</div>\n",
+                "<div class=\"notice\">摘要覆盖的字节流：设备实际返回的字节 + 不可读范围以 0x00 填充。摘要覆盖完整目标范围，但被替代范围的原始内容无法确认：摘要可能与完好介质上的哈希相同，也可能不同，不能作为介质内容未被替换的证明。</div>\n",
             );
         }
     }
@@ -586,7 +597,25 @@ fn percent(bytes_read: u64, total: u64) -> f64 {
     if total == 0 {
         0.0
     } else {
-        (bytes_read as f64 / total as f64 * 10_000.0).round() / 100.0
+        bytes_read as f64 / total as f64 * 100.0
+    }
+}
+
+/// Percentage for display. Never renders `100.0000%` unless the byte count
+/// really equals a non-zero target: rounding up would claim coverage the read
+/// pass does not have.
+fn percent_text(bytes: u64, total: u64) -> String {
+    if total == 0 {
+        return "0.0000%".to_string();
+    }
+    if bytes >= total {
+        return "100.0000%".to_string();
+    }
+    let rendered = format!("{:.4}%", percent(bytes, total));
+    if rendered == "100.0000%" {
+        "<100.0000%".to_string()
+    } else {
+        rendered
     }
 }
 

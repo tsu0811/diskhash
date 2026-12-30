@@ -230,7 +230,12 @@ fn partitions(app: &mut DiskHashApp, ui: &mut egui::Ui, p: &Palette) {
             });
         });
     if let Some(index) = pick {
-        app.selected_partition = crate::app::toggled_partition(app.selected_partition, index);
+        let chosen = list.iter().find(|partition| partition.index == index);
+        if crate::app::toggled_partition(app.selected_partition, index) == Some(index) {
+            app.select_partition(chosen);
+        } else {
+            app.select_partition(None);
+        }
     }
 }
 

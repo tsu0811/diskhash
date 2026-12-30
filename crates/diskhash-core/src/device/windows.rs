@@ -29,9 +29,9 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetVolumeInformationW, ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL,
-    FILE_BEGIN, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING,
+    CreateFileW, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    ReadFile, SetFilePointerEx, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::SystemInformation::{GetWindowsDirectoryW, OSVERSIONINFOEXW};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -48,6 +48,7 @@ const GENERIC_READ: u32 = 0x8000_0000;
 
 const IOCTL_STORAGE_BASE: u32 = 0x2D;
 const IOCTL_DISK_BASE: u32 = 0x07;
+const IOCTL_VOLUME_BASE: u32 = 0x56;
 
 const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
     (device_type << 16) | (access << 14) | (function << 2) | method
@@ -58,6 +59,7 @@ const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = ctl_code(IOCTL_DISK_BASE, 0x0028, 
 const IOCTL_DISK_GET_DRIVE_LAYOUT_EX: u32 = ctl_code(IOCTL_DISK_BASE, 0x0014, 0, 0);
 const IOCTL_STORAGE_GET_DEVICE_NUMBER: u32 = ctl_code(IOCTL_STORAGE_BASE, 0x0420, 0, 0);
 const IOCTL_STORAGE_QUERY_PROPERTY: u32 = ctl_code(IOCTL_STORAGE_BASE, 0x0500, 0, 0);
+const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = ctl_code(IOCTL_VOLUME_BASE, 0x0000, 0, 0);
 
 const STORAGE_DEVICE_PROPERTY: u32 = 0;
 const STORAGE_ACCESS_ALIGNMENT_PROPERTY: u32 = 6;
@@ -246,6 +248,168 @@ pub fn system_disk_number() -> Option<u32> {
         CloseHandle(handle);
         number
     }
+}
+
+// ---------------------------------------------------------------------------
+// Volume → physical disk resolution
+// ---------------------------------------------------------------------------
+
+/// Why the physical disks behind a path could not be determined.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeError {
+    /// The path is not on a local volume (network share or unmapped device).
+    NotLocal,
+    /// The volume exists but could not be queried.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for VolumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VolumeError::NotLocal => write!(f, "路径不在本地卷上"),
+            VolumeError::Unavailable(detail) => write!(f, "{detail}"),
+        }
+    }
+}
+
+/// Physical disk numbers backing the volume that contains `path`.
+///
+/// The path does not have to exist: the nearest existing ancestor is used, so a
+/// report file that has not been created yet still resolves. Drive letters are
+/// deliberately not compared, because a directory mount point or a spanned
+/// volume can put several physical disks behind one path.
+pub fn disks_backing_path(path: &std::path::Path) -> Result<Vec<u32>, VolumeError> {
+    let probe = resolve_for_volume(path).ok_or_else(|| {
+        VolumeError::Unavailable(format!(
+            "路径不存在且没有可用的上级目录：{}",
+            path.display()
+        ))
+    })?;
+    let wide = to_wide(&probe.to_string_lossy());
+    let mut mount = [0u16; 264];
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), mount.as_mut_ptr(), mount.len() as u32) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        return Err(VolumeError::Unavailable(format!(
+            "无法解析 {} 所在卷（Win32 错误 {code}：{}）",
+            probe.display(),
+            win32_message(code)
+        )));
+    }
+    let len = mount
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(mount.len());
+    let mount_path = String::from_utf16_lossy(&mount[..len]);
+    let normalized = mount_path.strip_prefix(r"\\?\").unwrap_or(&mount_path);
+    if normalized.starts_with(r"\\") {
+        return Err(VolumeError::NotLocal);
+    }
+    // A mount point is a directory: its handle cannot answer volume IOCTLs, so
+    // resolve it to the volume device path first. This also covers a folder
+    // mount point, which has no drive letter of its own.
+    let device_path = volume_device_path(normalized).ok_or_else(|| {
+        VolumeError::Unavailable(format!("无法把挂载点 {normalized} 解析为卷设备路径"))
+    })?;
+    let handle = open_volume(&device_path).map_err(|code| {
+        VolumeError::Unavailable(format!(
+            "无法打开卷 {device_path}（Win32 错误 {code}：{}）",
+            win32_message(code)
+        ))
+    })?;
+    let disks = unsafe { query_volume_disks(handle) };
+    unsafe { CloseHandle(handle) };
+    disks
+        .ok_or_else(|| VolumeError::Unavailable(format!("无法查询卷 {device_path} 的底层物理磁盘")))
+}
+
+/// Volume device path for a mount point, without the trailing separator.
+fn volume_device_path(mount_point: &str) -> Option<String> {
+    let wide = to_wide(mount_point);
+    let mut name = [0u16; 128];
+    let ok = unsafe {
+        GetVolumeNameForVolumeMountPointW(wide.as_ptr(), name.as_mut_ptr(), name.len() as u32)
+    };
+    if ok != 0 {
+        let len = name
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(name.len());
+        let volume = String::from_utf16_lossy(&name[..len]);
+        let trimmed = volume.trim_end_matches('\\');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    // Fall back to the drive-letter form for a plain root such as `C:\`.
+    let letter = mount_point.chars().next()?;
+    if letter.is_ascii_alphabetic() && mount_point.len() <= 3 {
+        return Some(format!(r"\\.\{letter}:"));
+    }
+    None
+}
+
+fn resolve_for_volume(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut current = Some(absolute.as_path());
+    while let Some(candidate) = current {
+        if candidate.exists() {
+            return Some(candidate.to_path_buf());
+        }
+        current = candidate.parent();
+    }
+    None
+}
+
+fn open_volume(path: &str) -> Result<HANDLE, u32> {
+    let wide = to_wide(path);
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        Err(unsafe { GetLastError() })
+    } else {
+        Ok(handle)
+    }
+}
+
+/// `VOLUME_DISK_EXTENTS` is a `u32` count, four bytes of padding for the
+/// 8-byte alignment of `DISK_EXTENT`, then 24-byte extents whose first `u32` is
+/// the disk number.
+unsafe fn query_volume_disks(handle: HANDLE) -> Option<Vec<u32>> {
+    const HEADER: usize = 8;
+    const EXTENT: usize = 24;
+    const MAX_EXTENTS: usize = 32;
+    let mut buffer = [0u8; HEADER + EXTENT * MAX_EXTENTS];
+    if ioctl_out(handle, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &mut buffer).is_ok() {
+        let count = u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+        let mut disks = Vec::new();
+        for index in 0..count.min(MAX_EXTENTS) {
+            let base = HEADER + index * EXTENT;
+            disks.push(u32::from_ne_bytes([
+                buffer[base],
+                buffer[base + 1],
+                buffer[base + 2],
+                buffer[base + 3],
+            ]));
+        }
+        if !disks.is_empty() {
+            return Some(disks);
+        }
+    }
+    query_device_number(handle).map(|number| vec![number])
 }
 
 // ---------------------------------------------------------------------------

@@ -188,9 +188,13 @@ pub(crate) struct DiskHashApp {
     partition_probe_rx: Option<Receiver<PartitionProbeResult>>,
     partition_probe_pending: usize,
     pub(crate) partitions_probing: bool,
-    /// Selected partition number. Reserved for partition-scoped hashing; the
-    /// 1.0 task always covers the whole device.
+    /// Selected partition number, kept in sync with the snapshot below.
     pub(crate) selected_partition: Option<u32>,
+    /// The partition exactly as it looked when the user clicked it. A list
+    /// refresh clears the live layout, so the target is always resolved against
+    /// this snapshot: an unconfirmed partition must block the task instead of
+    /// silently widening it to the whole disk.
+    pub(crate) selected_partition_snapshot: Option<PartitionInfo>,
 
     pub(crate) algorithms: [bool; 7],
     pub(crate) block_size_mib: u64,
@@ -240,6 +244,18 @@ pub(crate) struct DiskHashApp {
     auto_shot: Option<crate::autoshot::AutoShot>,
 }
 
+/// What a new task would hash, resolved from the frozen selection against the
+/// partition layout currently known for the selected disk.
+pub(crate) enum TargetSelection {
+    /// No partition is selected: the whole device.
+    WholeDisk,
+    /// The selected partition, still matching the layout the user clicked.
+    Partition(PartitionInfo),
+    /// A partition is selected but cannot be confirmed. Adding a task must be
+    /// refused: falling back to the whole disk would silently widen the target.
+    Unresolved(String),
+}
+
 impl DiskHashApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mode = Mode::Light;
@@ -270,6 +286,7 @@ impl DiskHashApp {
             partition_probe_pending: 0,
             partitions_probing: false,
             selected_partition: None,
+            selected_partition_snapshot: None,
             algorithms,
             block_size_mib: diskhash_core::task::DEFAULT_BLOCK_SIZE_MIB,
             read_error_policy: ReadErrorPolicy::ZeroFillAndContinue,
@@ -369,6 +386,7 @@ impl DiskHashApp {
         self.selected_disk = None;
         self.selected_snapshot = None;
         self.selected_partition = None;
+        self.selected_partition_snapshot = None;
     }
 
     /// Select a disk and capture the snapshot the user is looking at.
@@ -380,6 +398,7 @@ impl DiskHashApp {
             .find(|disk| disk.device_number == number)
             .cloned();
         self.selected_partition = None;
+        self.selected_partition_snapshot = None;
     }
 
     /// Query the partition layout of every disk on one background thread, so
@@ -476,13 +495,29 @@ impl DiskHashApp {
             .unwrap_or(false)
     }
 
-    /// The partition selected in the details panel, if any.
-    pub(crate) fn selected_partition_info(&self) -> Option<PartitionInfo> {
-        let index = self.selected_partition?;
-        self.partitions()
-            .iter()
-            .find(|partition| partition.index == index)
-            .cloned()
+    /// Select the partition the user clicked, or clear the selection. The
+    /// clicked entry is frozen so a later refresh cannot turn a partition task
+    /// into a whole-disk task.
+    pub(crate) fn select_partition(&mut self, partition: Option<&PartitionInfo>) {
+        self.selected_partition = partition.map(|partition| partition.index);
+        self.selected_partition_snapshot = partition.cloned();
+    }
+
+    /// Resolve what a new task would actually hash. The preview and the enqueue
+    /// path both go through this, so what the bottom bar promises is what the
+    /// task card carries.
+    pub(crate) fn resolve_target_selection(&self) -> TargetSelection {
+        resolve_selection(
+            self.selected_disk,
+            self.selected_partition_snapshot.as_ref(),
+            self.selected_disk
+                .and_then(|number| self.partitions_by_disk.get(&number))
+                .map(Vec::as_slice),
+            self.selected_disk
+                .and_then(|number| self.partition_errors.get(&number))
+                .map(String::as_str),
+            self.partitions_probing,
+        )
     }
 
     /// `true` when the list was refreshed and the live entry no longer matches
@@ -526,19 +561,26 @@ impl DiskHashApp {
             self.notice = Some(("请先在左侧选择一块物理磁盘。".to_string(), true));
             return;
         };
-        let partition = self.selected_partition_info();
-        if let Some(partition) = partition.as_ref() {
-            if !partition_range_fits(partition, snapshot.size_bytes) {
-                self.notice = Some((
-                    format!(
-                        "所选分区范围无效：偏移 {}、长度 {}，超过枚举到的设备容量 {} 字节。",
-                        partition.offset_bytes, partition.length_bytes, snapshot.size_bytes
-                    ),
-                    true,
-                ));
+        let partition = match self.resolve_target_selection() {
+            TargetSelection::WholeDisk => None,
+            TargetSelection::Partition(partition) => {
+                if !partition_range_fits(&partition, snapshot.size_bytes) {
+                    self.notice = Some((
+                        format!(
+                            "所选分区范围无效：偏移 {}、长度 {}，超过枚举到的设备容量 {} 字节。",
+                            partition.offset_bytes, partition.length_bytes, snapshot.size_bytes
+                        ),
+                        true,
+                    ));
+                    return;
+                }
+                Some(partition)
+            }
+            TargetSelection::Unresolved(reason) => {
+                self.notice = Some((reason, true));
                 return;
             }
-        }
+        };
         let algorithms = self.selected_algorithms();
         if algorithms.is_empty() {
             self.notice = Some(("请至少选择一种哈希算法。".to_string(), true));
@@ -563,6 +605,12 @@ impl DiskHashApp {
             if unique != *current {
                 self.report_path = unique.display().to_string();
                 report_path = Some(unique);
+            }
+        }
+        if let Some(path) = report_path.as_ref() {
+            if let Some(reason) = report_path_on_target_disk(path, snapshot.device_number) {
+                self.notice = Some((reason, true));
+                return;
             }
         }
         let config = ContractConfig {
@@ -706,17 +754,28 @@ impl DiskHashApp {
             self.notice = Some((QUEUED_NOTICE.to_string(), false));
             return;
         }
+        let report_path = self.report_path_for_start(&task);
         if let Some(queued) = self.tasks.iter_mut().find(|queued| queued.id == id) {
             reset_task_for_rerun(queued);
+            queued.report_path = report_path.clone();
         }
         self.clear_result_state();
-        self.launch(task);
+        self.launch(task, report_path);
     }
 
-    fn launch(&mut self, task: TaskItem) {
+    /// Report destination for a (re)start. A rerun must not reuse the earlier
+    /// path: writing the new report would destroy the only record of the
+    /// previous run. The first start keeps the path chosen when the card was
+    /// created, unless something already occupies it.
+    fn report_path_for_start(&self, task: &TaskItem) -> Option<PathBuf> {
+        task.report_path
+            .as_deref()
+            .map(|current| unique_report_path(current, task.id, &self.tasks))
+    }
+
+    fn launch(&mut self, task: TaskItem, report_path: Option<PathBuf>) {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let report_path = task.report_path.clone();
         let worker = backend::spawn_task(
             self.backend,
             task.config.clone(),
@@ -920,10 +979,12 @@ impl DiskHashApp {
         let Some(task) = self.tasks.iter().find(|task| task.id == id).cloned() else {
             return false;
         };
+        let report_path = self.report_path_for_start(&task);
         if let Some(queued) = self.tasks.iter_mut().find(|queued| queued.id == id) {
             reset_task_for_rerun(queued);
+            queued.report_path = report_path.clone();
         }
-        self.launch(task);
+        self.launch(task, report_path);
         true
     }
 
@@ -960,8 +1021,16 @@ impl DiskHashApp {
                     {
                         task.report_status = status.clone();
                     }
+                    // Only the run still being viewed may change: the user may
+                    // have opened another card while the retry was in flight.
+                    if self
+                        .last_result
+                        .as_ref()
+                        .is_some_and(|result| result.task_id == task_id)
+                    {
+                        self.last_report_status = status.clone();
+                    }
                 }
-                self.last_report_status = status;
                 self.notice = Some((
                     if ok {
                         "报告已重新导出。".to_string()
@@ -1088,8 +1157,8 @@ impl DiskHashApp {
             return;
         }
         if batch_member {
-            self.last_result = Some((*result).clone());
-            self.last_report_status = report_status;
+            // The run being viewed must not change under the user: a batch
+            // member keeps its result on its own card and is opened from there.
             self.notice = Some(("批量任务已完成，结果保留在任务卡中。".to_string(), false));
         } else {
             self.notice = None;
@@ -1186,6 +1255,7 @@ fn unique_report_path(path: &std::path::Path, task_id: u64, tasks: &[TaskItem]) 
         candidate.exists()
             || tasks
                 .iter()
+                .filter(|task| task.id != task_id)
                 .filter_map(|task| task.report_path.as_deref())
                 .any(|existing| existing == candidate)
     };
@@ -1222,6 +1292,19 @@ fn reset_task_for_rerun(task: &mut TaskItem) {
     task.report_status = ReportStatus::NotRequested;
 }
 
+/// Refuse a report location that sits on the disk being measured: writing the
+/// report would change the very bytes the digests describe. A location whose
+/// backing disk cannot be resolved is allowed, as in the CLI.
+fn report_path_on_target_disk(path: &std::path::Path, device_number: u32) -> Option<String> {
+    match diskhash_core::device::disks_backing_path(path) {
+        Ok(disks) if disks.contains(&device_number) => Some(format!(
+            "报告路径 {} 位于被测磁盘 PhysicalDrive{device_number} 上：写入报告会改变被测内容，请改用其他磁盘。",
+            path.display()
+        )),
+        _ => None,
+    }
+}
+
 /// Validate a partition range against the snapshot available at task
 /// creation. A zero snapshot length means enumeration could not determine the
 /// capacity; Core will still validate against the real device length after it
@@ -1235,6 +1318,81 @@ fn partition_range_fits(partition: &PartitionInfo, device_length: u64) -> bool {
             .offset_bytes
             .checked_add(partition.length_bytes)
             .is_some_and(|end| end <= device_length)
+}
+
+/// The layout fields that decide which bytes a partition task covers. Kept at
+/// least as strict as Core's start-of-task re-check, so the GUI never queues a
+/// task that Core would reject. A field the layout does not report counts as a
+/// mismatch here: the target cannot be confirmed, so the task must not start.
+fn same_partition_layout(expected: &PartitionInfo, actual: &PartitionInfo) -> bool {
+    if expected.index != actual.index
+        || expected.offset_bytes != actual.offset_bytes
+        || expected.length_bytes != actual.length_bytes
+    {
+        return false;
+    }
+    let same_style = match (
+        expected.partition_table_style.as_deref(),
+        actual.partition_table_style.as_deref(),
+    ) {
+        (Some(expected_style), Some(actual_style)) => {
+            expected_style.eq_ignore_ascii_case(actual_style)
+        }
+        _ => false,
+    };
+    let same_type_id = match (
+        expected.partition_type_id.as_deref(),
+        actual.partition_type_id.as_deref(),
+    ) {
+        (Some(expected_id), Some(actual_id)) => expected_id.eq_ignore_ascii_case(actual_id),
+        _ => false,
+    };
+    same_style && same_type_id
+}
+
+/// Resolve the frozen selection against what is currently known about the
+/// selected disk. Anything that cannot be confirmed becomes `Unresolved`; only
+/// an explicitly empty selection means the whole disk.
+fn resolve_selection(
+    selected_disk: Option<u32>,
+    expected: Option<&PartitionInfo>,
+    live: Option<&[PartitionInfo]>,
+    error: Option<&str>,
+    probing: bool,
+) -> TargetSelection {
+    let Some(expected) = expected else {
+        return TargetSelection::WholeDisk;
+    };
+    if selected_disk.is_none() {
+        return TargetSelection::Unresolved("所选磁盘已不在列表中，请重新选择磁盘。".to_string());
+    }
+    if let Some(error) = error {
+        return TargetSelection::Unresolved(format!("无法确认分区布局，拒绝添加任务：{error}"));
+    }
+    let Some(live) = live else {
+        let reason = if probing {
+            "正在读取分区布局，请等待读取完成后再添加任务。"
+        } else {
+            "未能获取分区布局，请刷新磁盘列表后重新选择分区。"
+        };
+        return TargetSelection::Unresolved(reason.to_string());
+    };
+    let Some(actual) = live
+        .iter()
+        .find(|partition| partition.index == expected.index)
+    else {
+        return TargetSelection::Unresolved(format!(
+            "所选分区 {} 已不存在，请刷新磁盘列表后重新选择。",
+            expected.index
+        ));
+    };
+    if !same_partition_layout(expected, actual) {
+        return TargetSelection::Unresolved(format!(
+            "分区 {} 的布局已变化，请刷新磁盘列表后重新选择。",
+            expected.index
+        ));
+    }
+    TargetSelection::Partition(expected.clone())
 }
 
 /// Pure scheduling rule for one pass of the batch scheduler.
@@ -1429,6 +1587,106 @@ mod tests {
         assert!(partition_range_fits(&partition(0, 100), 0));
     }
 
+    fn layout(index: u32, offset: u64, length: u64) -> PartitionInfo {
+        PartitionInfo {
+            index,
+            offset_bytes: offset,
+            length_bytes: length,
+            drive_letter: None,
+            label: None,
+            file_system: None,
+            partition_type: Some("GPT 基本数据分区".to_string()),
+            partition_table_style: Some("GPT".to_string()),
+            partition_type_id: Some("{EBD0A0A2-B9E5-4433-87C0-68B6B72699C7}".to_string()),
+            encryption: None,
+            is_system: false,
+            is_boot: false,
+        }
+    }
+
+    #[test]
+    fn an_empty_selection_means_the_whole_disk() {
+        assert!(matches!(
+            resolve_selection(Some(0), None, Some(&[layout(1, 0, 100)]), None, false),
+            TargetSelection::WholeDisk
+        ));
+    }
+
+    #[test]
+    fn a_cleared_layout_never_falls_back_to_the_whole_disk() {
+        let chosen = layout(1, 0, 100);
+        let resolved = resolve_selection(Some(0), Some(&chosen), None, None, true);
+        assert!(
+            matches!(resolved, TargetSelection::Unresolved(_)),
+            "a pending probe must block the task, not widen it to the whole disk"
+        );
+    }
+
+    #[test]
+    fn a_probe_error_never_falls_back_to_the_whole_disk() {
+        let chosen = layout(1, 0, 100);
+        let resolved = resolve_selection(Some(0), Some(&chosen), None, Some("拒绝访问"), false);
+        assert!(matches!(resolved, TargetSelection::Unresolved(_)));
+    }
+
+    #[test]
+    fn a_vanished_partition_is_unresolved() {
+        let chosen = layout(2, 0, 100);
+        let resolved = resolve_selection(
+            Some(0),
+            Some(&chosen),
+            Some(&[layout(1, 0, 100)]),
+            None,
+            false,
+        );
+        assert!(matches!(resolved, TargetSelection::Unresolved(_)));
+    }
+
+    #[test]
+    fn a_moved_partition_is_unresolved() {
+        let chosen = layout(1, 0, 100);
+        let resolved = resolve_selection(
+            Some(0),
+            Some(&chosen),
+            Some(&[layout(1, 4096, 100)]),
+            None,
+            false,
+        );
+        assert!(matches!(resolved, TargetSelection::Unresolved(_)));
+    }
+
+    #[test]
+    fn a_layout_field_the_probe_did_not_report_is_unresolved() {
+        let chosen = layout(1, 0, 100);
+        let mut actual = layout(1, 0, 100);
+        actual.partition_table_style = None;
+        let resolved = resolve_selection(Some(0), Some(&chosen), Some(&[actual]), None, false);
+        assert!(matches!(resolved, TargetSelection::Unresolved(_)));
+    }
+
+    #[test]
+    fn an_unchanged_partition_resolves_to_the_frozen_snapshot() {
+        let chosen = layout(1, 0, 100);
+        match resolve_selection(
+            Some(0),
+            Some(&chosen),
+            Some(&[layout(1, 0, 100)]),
+            None,
+            false,
+        ) {
+            TargetSelection::Partition(partition) => {
+                assert_eq!(partition.index, 1);
+                assert_eq!(partition.length_bytes, 100);
+            }
+            TargetSelection::WholeDisk => {
+                panic!("an unchanged partition must not resolve to the whole disk")
+            }
+            TargetSelection::Unresolved(reason) => {
+                panic!("an unchanged partition must resolve, got: {reason}")
+            }
+        }
+    }
+
     #[test]
     fn batch_scheduler_preserves_device_exclusivity() {
         let waiting = VecDeque::from([1u64, 2, 3]);
@@ -1507,6 +1765,48 @@ mod tests {
         let unique = unique_report_path(&path, 7, &[]);
         assert_ne!(unique, path);
         assert!(unique.to_string_lossy().contains("task7"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rerun_never_reuses_the_previous_report_path() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("diskhash-gui-rerun-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("DiskHash-Report.html");
+        let tasks = vec![task(7, Some(path.clone()))];
+
+        // The card's own path is not a conflict, so the first start keeps it.
+        assert_eq!(unique_report_path(&path, 7, &tasks), path);
+
+        // Once the earlier report exists, a rerun must move to a new file
+        // instead of destroying it.
+        std::fs::write(&path, b"previous report").unwrap();
+        let rerun = unique_report_path(&path, 7, &tasks);
+        assert_ne!(rerun, path);
+        assert!(rerun.to_string_lossy().contains("task7"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_report_location_on_the_measured_disk_is_refused() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("diskhash-gui-samedisk-{stamp}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("report.html");
+
+        let disks = diskhash_core::device::disks_backing_path(&path)
+            .expect("a local temp dir resolves to its backing disk");
+        let number = *disks.first().expect("at least one backing disk");
+        assert!(report_path_on_target_disk(&path, number).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -9,7 +9,7 @@
 use diskhash_core::util::human_bytes;
 use eframe::egui::{self, Margin, RichText, Stroke};
 
-use crate::app::DiskHashApp;
+use crate::app::{DiskHashApp, TargetSelection};
 use crate::theme::space;
 use crate::widgets::{self, Tone};
 
@@ -93,6 +93,9 @@ fn add_block_reason(app: &DiskHashApp) -> Option<String> {
     if app.selected_snapshot.is_none() {
         return Some("请先在左侧选择一块物理磁盘。".to_string());
     }
+    if let TargetSelection::Unresolved(reason) = app.resolve_target_selection() {
+        return Some(reason);
+    }
     if app.selected_algorithms().is_empty() {
         return Some("请至少选择一种哈希算法。".to_string());
     }
@@ -102,13 +105,13 @@ fn add_block_reason(app: &DiskHashApp) -> Option<String> {
     None
 }
 
-/// One-line preview of the target a new task card would carry. The target is
-/// always the whole device: the partition selection is a reserved hook and does
-/// not narrow the computation.
+/// One-line preview of the target a new task card would carry. It resolves the
+/// selection exactly like `add_task`, so the preview can never promise a
+/// partition the queued task would not hash.
 fn ready_summary(app: &DiskHashApp) -> Option<String> {
     let snapshot = app.selected_snapshot.as_ref()?;
-    let (target, bytes) = match app.selected_partition_info() {
-        Some(partition) => (
+    let (target, bytes) = match app.resolve_target_selection() {
+        TargetSelection::Partition(partition) => (
             format!(
                 "PhysicalDrive{} / {}（{}）",
                 snapshot.device_number,
@@ -117,10 +120,11 @@ fn ready_summary(app: &DiskHashApp) -> Option<String> {
             ),
             partition.length_bytes,
         ),
-        None => (
+        TargetSelection::WholeDisk => (
             format!("PhysicalDrive{}（整盘）", snapshot.device_number),
             snapshot.size_bytes,
         ),
+        TargetSelection::Unresolved(_) => return None,
     };
     let policy = match app.read_error_policy {
         diskhash_core::task::ReadErrorPolicy::ZeroFillAndContinue => {

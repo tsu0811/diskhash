@@ -8,8 +8,8 @@ use crate::error::{CoreError, DeviceError};
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    enumerate_devices, enumerate_partitions, is_elevated, system_disk_number, windows_version,
-    WindowsDeviceOpener, WindowsVersion,
+    disks_backing_path, enumerate_devices, enumerate_partitions, is_elevated, system_disk_number,
+    windows_version, VolumeError, WindowsDeviceOpener, WindowsVersion,
 };
 
 #[cfg(any(test, feature = "mock"))]

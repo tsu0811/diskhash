@@ -175,15 +175,7 @@ pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
     if result.has_complete_hashes() {
         ui.label(RichText::new("哈希摘要").strong());
         ui.add_space(space::XS);
-        widgets::muted(
-            ui,
-            &p,
-            if result.has_zero_fill() {
-                "摘要类型：零填充数据流摘要（设备可读字节 + 不可读范围的 0x00 填充）"
-            } else {
-                "摘要类型：原始数据流摘要"
-            },
-        );
+        digest_provenance(ui, &p, &result);
         ui.add_space(space::XS);
         for hash in &result.hashes {
             ui.horizontal(|ui| {
@@ -287,6 +279,20 @@ pub(crate) fn show(app: &mut DiskHashApp, ui: &mut egui::Ui) {
     if retry {
         app.retry_report();
     }
+}
+
+/// Where a digest comes from. Every place that can copy a digest shows this
+/// same line, so a zero-filled stream is never copied without its caveat.
+pub(crate) fn digest_provenance(ui: &mut egui::Ui, p: &crate::theme::Palette, result: &TaskResult) {
+    widgets::muted(
+        ui,
+        p,
+        if result.has_zero_fill() {
+            "摘要类型：零填充数据流摘要（设备可读字节 + 不可读范围的 0x00 填充）；该摘要对应合成数据流，不代表源介质不可读区域的真实内容。"
+        } else {
+            "摘要类型：原始数据流摘要"
+        },
+    );
 }
 
 fn result_tone(state: TaskState) -> Tone {

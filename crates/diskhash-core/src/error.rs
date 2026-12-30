@@ -210,6 +210,9 @@ pub enum ReportError {
 
     #[error("报告写入失败：{0}")]
     Io(String),
+
+    #[error("报告目标已存在：{0}")]
+    Exists(String),
 }
 
 impl ReportError {
